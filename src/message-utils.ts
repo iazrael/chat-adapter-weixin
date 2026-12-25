@@ -1,10 +1,22 @@
 import crypto from "node:crypto";
 import { MessageItemType, MessageType, type MessageItem, type WeixinMessage } from "./types.js";
 
+function stableId(id: unknown): id is string | number {
+  return (typeof id === "string" && Boolean(id.trim())) || (typeof id === "number" && Number.isSafeInteger(id));
+}
+
+/** Existing top-level receipt keys keep precedence. iLink may only supply item.msg_id. */
+export function stableMessageId(msg: WeixinMessage): string | undefined {
+  if (stableId(msg.message_id)) return String(msg.message_id);
+  if (typeof msg.client_id === "string" && msg.client_id.trim()) return msg.client_id;
+  if (Number.isSafeInteger(msg.seq)) return `seq:${msg.seq}`;
+  const itemId = Array.isArray(msg.item_list) && msg.item_list.find(item => stableId(item?.msg_id))?.msg_id;
+  return itemId ? String(itemId).trim() : undefined;
+}
+
 export function buildMessageId(msg: WeixinMessage): string {
-  if (msg.message_id != null) return String(msg.message_id);
-  if (msg.client_id) return msg.client_id;
-  if (msg.seq != null) return `seq:${msg.seq}`;
+  const id = stableMessageId(msg);
+  if (id !== undefined) return id;
   const stable = JSON.stringify({
     from: msg.from_user_id,
     to: msg.to_user_id,

@@ -10,10 +10,10 @@ describe("Weixin thread IDs", () => {
     expect(decodeThreadId(encoded)).toEqual(data);
   });
 
-  it("derives channel ID from account ID", () => {
+  it("uses the full DM identity as the channel ID", () => {
     const encoded = encodeThreadId({ accountId: "abc@im.bot", userId: "u@im.wechat" });
 
-    expect(channelIdFromThreadId(encoded)).toBe("weixin:YWJjQGltLmJvdA");
+    expect(channelIdFromThreadId(encoded)).toBe(encoded);
   });
 
   it("rejects invalid formats", () => {

@@ -96,6 +96,15 @@ export class WeixinRuntimeState {
     return Boolean(await this.state.get(this.key("received", eventId)));
   }
 
+  async claimDispatch(eventId: string): Promise<boolean> {
+    // Once claimed, the handler may already have performed external side effects.
+    return this.state.setIfNotExists(this.key("received", eventId), "dispatch-started", CONTEXT_TOKEN_TTL_MS);
+  }
+
+  async markUncertain(eventId: string): Promise<void> {
+    await this.state.set(this.key("received", eventId), "needs-reconciliation", CONTEXT_TOKEN_TTL_MS);
+  }
+
   async markReceived(eventId: string): Promise<void> {
     await this.state.set(this.key("received", eventId), true, CONTEXT_TOKEN_TTL_MS);
   }

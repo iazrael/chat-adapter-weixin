@@ -523,3 +523,88 @@ describe("reliable text transport", () => {
     }
   });
 });
+
+describe("DM isolation and recovery", () => {
+  it("real SDK channel history returns only the one peer, with no duplicate messages", async () => {
+    const users = ["a@im.wechat", "b@im.wechat"];
+    const protocol = makeProtocol({ getUpdates: async () => ({
+      msgs: users.map((user, i) => incoming(i+1, user, { from_user_id: user })),
+    }) });
+    const { adapter, chat } = await createInitializedAdapter(protocol);
+    chat.onDirectMessage(async () => {});
+    try {
+      await adapter.pollOnce();
+      for (const user of users) {
+        const threadId = await adapter.openDM(user);
+        const channel = adapter.channelIdFromThreadId(threadId);
+        expect((await adapter.fetchThread(threadId)).channelId).toBe(channel);
+        expect((await chat.history.channel.listMessages(channel)).messages.map(m => m.text)).toEqual([user]);
+      }
+    } finally { await chat.shutdown(); }
+  });
+
+  it("delivers item-level identities once, skips malformed entries without blocking later DMs", async () => {
+    const itemOnly = incoming(1, "ignored", {
+      message_id: " ",
+      item_list: [{type: MessageItemType.TEXT, text_item: {text: "first"}},
+        {type: MessageItemType.TEXT, msg_id: "item-01", text_item: {text: "second"}}],
+    });
+    const protocol = makeProtocol({getUpdates: async () => ({
+      msgs: [incoming(0, "no identity", {message_id: undefined}), itemOnly, incoming(2, "normal")],
+      get_updates_buf: "after",
+    })});
+    const ids: string[] = [];
+    const { adapter, chat, state } = await createInitializedAdapter(protocol, {
+      durableInbound: async ({eventId, message}) => {
+        expect(message.id).toBe(eventId);
+        ids.push(eventId);
+      },
+    });
+    try {
+      await adapter.pollOnce();
+      await adapter.pollOnce();
+      expect(new Set(ids).size).toBe(2);
+      expect(ids).toHaveLength(2);
+      expect(await new WeixinRuntimeState(state, "acc@im.bot").getUpdatesBuf()).toBe("after");
+    } finally { await chat.shutdown(); }
+  });
+
+  it("retries a transient failure reading cooldown before the first poll", async () => {
+    const state = createMemoryState();
+    vi.spyOn(state, "get").mockRejectedValueOnce(new Error("temporary state failure"));
+    const protocol = makeProtocol();
+    const states: string[] = [];
+    const { chat } = await createInitializedAdapter(protocol, {
+      polling: {enabled: true, retryDelayMs: 100},
+      onConnectionState: ({status}) => states.push(status),
+    }, state);
+    try {
+      await vi.waitFor(() => expect(states).toContain("connected"));
+      expect(states).toContain("retrying");
+      expect(protocol.notifyStart).toHaveBeenCalledTimes(1);
+    } finally { await chat.shutdown(); }
+  });
+});
+
+it("does not replay ordinary SDK handler on uncertain reply, even after reconnect", async () => {
+  const state = createMemoryState();
+  const protocol = makeProtocol({
+    getUpdates: async () => ({ msgs: [incoming(1, "hello")], get_updates_buf: "next" }),
+    sendMessage: vi.fn(async () => { throw new Error("timeout after submit"); }),
+  });
+  let calls = 0;
+  for (let run = 0; run < 2; run++) {
+    const { adapter, chat } = await createInitializedAdapter(protocol, {}, state);
+    chat.onDirectMessage(async (thread) => {
+      calls++;
+      await thread.post("ack");
+    });
+    try {
+      await adapter.pollOnce();
+      await adapter.pollOnce();
+      expect(await new WeixinRuntimeState(state, "acc@im.bot").getUpdatesBuf()).toBe("next");
+    } finally { await chat.shutdown(); }
+  }
+  expect(calls).toBe(1);
+  expect(protocol.sendMessage).toHaveBeenCalledTimes(1);
+});

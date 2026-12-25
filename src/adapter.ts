@@ -21,6 +21,7 @@ import { WeixinFormatConverter } from "./format-converter.js";
 import {
   bodyFromItemList,
   buildMessageId,
+  stableMessageId,
   createClientId,
   getMessageUserId,
   isBotMessage,
@@ -125,7 +126,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       }, 30_000);
       this.reportState({ status: "connecting" });
       if (this.config.polling.enabled) {
-        this.pollPromise = this.runMonitor(this.abortController.signal).catch(() => {
+        this.pollPromise = this.pollLoop(this.abortController.signal).catch(() => {
           if (!this.abortController?.signal.aborted)
             this.logger.error("Weixin polling stopped unexpectedly");
         });
@@ -135,18 +136,6 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       this.state = null;
       throw error;
     }
-  }
-
-  private async runMonitor(signal: AbortSignal): Promise<void> {
-    if ((await this.state!.pauseUntil()) <= Date.now()) {
-      try {
-        await this.protocol.notifyStart({ signal });
-        this.notifiedStart = true;
-      } catch {
-        if (!signal.aborted) this.logger.warn("Weixin start notification failed");
-      }
-    }
-    if (!signal.aborted) await this.pollLoop(signal);
   }
 
   private async renewLease(): Promise<void> {
@@ -473,6 +462,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
 
   private async pollLoop(signal: AbortSignal): Promise<void> {
     let consecutiveFailures = 0;
+    let startAttempted = false;
     while (!signal.aborted) {
       try {
         const until = Math.max(this.localPauseUntil, await this.state!.pauseUntil());
@@ -481,6 +471,16 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
           await sleep(until - Date.now(), signal);
           continue;
         }
+        if (!startAttempted) {
+          startAttempted = true;
+          try {
+            await this.protocol.notifyStart({ signal });
+            this.notifiedStart = true;
+          } catch {
+            if (!signal.aborted) this.logger.warn("Weixin start notification failed");
+          }
+        }
+        signal.throwIfAborted();
         const started = Date.now();
         await this.pollOnce(signal);
         consecutiveFailures = 0;
@@ -587,8 +587,11 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       !raw.item_list.some((item) => item?.type === MessageItemType.TEXT)
     )
       return;
-    if (raw.message_id == null && !raw.client_id && raw.seq == null) {
-      throw new ValidationError("weixin", "Inbound text is missing a stable message identity");
+    const stableId = stableMessageId(raw);
+    if (stableId === undefined) {
+      // A malformed entry must neither cause side effects nor block all later DMs.
+      this.logger.warn("Skipped malformed Weixin inbound item: missing stable message identity");
+      return;
     }
     const eventId = this.eventId(raw, userId);
     if (await this.state.received(eventId)) return;
@@ -605,7 +608,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         message_type: raw.message_type,
         message_state: raw.message_state,
         create_time_ms: raw.create_time_ms,
-        item_list: [{ type: MessageItemType.TEXT, text_item: { text } }],
+        item_list: [{ type: MessageItemType.TEXT, msg_id: stableId, text_item: { text } }],
       },
       false,
     );
@@ -622,11 +625,19 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         message: parsed,
       });
     } else {
-      // Ordinary Chat SDK dispatch is best effort (SDK can catch errors/dedupe); durable hosts must supply a receipt.
-      await this.chat.processMessage(this, threadId, () => Promise.resolve(parsed), {
-        deduplicate: false,
-        propagateHandlerErrors: true,
-      });
+      // Unlike the durable inbox, an ordinary handler cannot safely be replayed: it may have
+      // run tools or posted a reply before a timeout. Record intent before entering user code.
+      if (!(await this.state.claimDispatch(eventId))) return;
+      try {
+        await this.chat.processMessage(this, threadId, () => Promise.resolve(parsed), {
+          deduplicate: false,
+          propagateHandlerErrors: true,
+        });
+      } catch {
+        this.logger.error(`Weixin handler outcome uncertain; reconcile event ${eventId} manually`);
+        await this.state.markUncertain(eventId);
+        return;
+      }
     }
     await this.state.markReceived(eventId);
   }

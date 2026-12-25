@@ -39,6 +39,7 @@ export function decodeThreadId(threadId: string): WeixinThreadId {
 }
 
 export function channelIdFromThreadId(threadId: string): string {
-  const { accountId } = decodeThreadId(threadId);
-  return `${ADAPTER_NAME}:${encodeSegment(accountId)}`;
+  // iLink only has private 1:1 conversations. The bot account is not a shared channel.
+  decodeThreadId(threadId);
+  return threadId;
 }
