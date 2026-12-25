@@ -22,3 +22,10 @@ describe("Weixin thread IDs", () => {
     expect(() => decodeThreadId("weixin:%%%%:dXNlcg")).toThrow(/Invalid base64url segment/);
   });
 });
+
+it("omits malformed identities from errors and rejects oversized identifiers", () => {
+  const secret = "not-an-error-field";
+  expect(() => decodeThreadId("weixin:" + secret + ":invalid%")).toThrow(/Invalid/);
+  try { decodeThreadId(secret); } catch (err) { expect(String(err)).not.toContain(secret); }
+  expect(() => encodeThreadId({ accountId: "acc", userId: "a".repeat(513) })).toThrow();
+});
