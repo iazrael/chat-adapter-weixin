@@ -25,27 +25,30 @@ export function isBotMessage(msg: WeixinMessage): boolean {
   return msg.message_type === MessageType.BOT;
 }
 
-export function bodyFromItemList(itemList?: MessageItem[]): string {
-  if (!itemList?.length) return "";
+export function bodyFromItemList(itemList?: MessageItem[], depth = 0): string {
+  if (!Array.isArray(itemList) || depth > 4) return "";
+  const messages: string[] = [];
   for (const item of itemList) {
-    if (item.type === MessageItemType.TEXT && item.text_item?.text != null) {
-      const text = String(item.text_item.text);
+    if (!item) continue;
+    if (item.type === MessageItemType.TEXT && typeof item.text_item?.text === "string") {
+      const text = item.text_item.text;
       const ref = item.ref_msg;
-      if (!ref) return text;
-      if (ref.message_item && isMediaItem(ref.message_item)) return text;
+      if (!ref || (ref.message_item && isMediaItem(ref.message_item))) {
+        messages.push(text);
+        continue;
+      }
       const parts: string[] = [];
-      if (ref.title) parts.push(ref.title);
+      if (typeof ref.title === "string") parts.push(ref.title);
       if (ref.message_item) {
-        const refBody = bodyFromItemList([ref.message_item]);
+        const refBody = bodyFromItemList([ref.message_item], depth + 1);
         if (refBody) parts.push(refBody);
       }
-      return parts.length ? `[引用: ${parts.join(" | ")}]\n${text}` : text;
-    }
-    if (item.type === MessageItemType.VOICE && item.voice_item?.text) {
-      return item.voice_item.text;
+      messages.push(parts.length ? `[引用: ${parts.join(" | ")}]\n${text}` : text);
+    } else if (item.type === MessageItemType.VOICE && typeof item.voice_item?.text === "string") {
+      messages.push(item.voice_item.text);
     }
   }
-  return "";
+  return messages.join("\n");
 }
 
 export function isMediaItem(item: MessageItem): boolean {

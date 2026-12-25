@@ -1,4 +1,5 @@
 import type { Logger } from "chat";
+import type { WeixinDurableInbound, WeixinConnectionState } from "./reliability.js";
 
 export const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 export const DEFAULT_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
@@ -7,6 +8,10 @@ export const DEFAULT_BOT_USERNAME = "weixin-bot";
 export const ADAPTER_NAME = "weixin";
 
 export interface WeixinAdapterConfig {
+  ownerId?: string;
+  durableInbound?: WeixinDurableInbound;
+  onConnectionState?: (state: WeixinConnectionState) => void;
+  trustedApiOrigins?: readonly string[];
   accountId?: string;
   token?: string;
   baseUrl?: string;
@@ -27,6 +32,10 @@ export interface WeixinPollingConfig {
 }
 
 export interface ResolvedWeixinAdapterConfig {
+  ownerId?: string;
+  durableInbound?: WeixinDurableInbound;
+  onConnectionState?: (state: WeixinConnectionState) => void;
+  trustedApiOrigins?: readonly string[];
   accountId: string;
   token: string;
   baseUrl: string;
@@ -45,6 +54,7 @@ export interface WeixinThreadId {
 
 export interface BaseInfo {
   channel_version?: string;
+  bot_agent?: string;
 }
 
 export const UploadMediaType = {
@@ -151,7 +161,7 @@ export interface MessageItem {
 
 export interface WeixinMessage {
   seq?: number;
-  message_id?: number;
+  message_id?: number | string;
   from_user_id?: string;
   to_user_id?: string;
   client_id?: string;
@@ -229,6 +239,18 @@ export interface WeixinLoginOptions {
   timeoutMs?: number;
   verbose?: boolean;
   onQRCode?: (qrCodeUrl: string) => void | Promise<void>;
+  /** The operator must expressly choose other-owner binding. */
+  bindOwnerMode?: "self" | "other";
+  verifyPin?: boolean;
+  onRealNameQRCode?: (content: string, signal: AbortSignal) => void | Promise<void>;
+  onVerifyCode?: (request: { retry: boolean; signal: AbortSignal }) => string | Promise<string>;
+  onStatus?: (status: QRStatusResponse["status"]) => void | Promise<void>;
+  signal?: AbortSignal;
+  routeTag?: string | number;
+  trustedApiOrigins?: readonly string[];
+  /** Only include credentials for this intended binding, never all host accounts. */
+  localTokenList?: readonly string[];
+  saveCredentials?: (result: WeixinLoginResult, signal: AbortSignal) => void | Promise<void>;
   fetchFn?: typeof fetch;
 }
 
@@ -245,7 +267,16 @@ export interface QRCodeResponse {
 }
 
 export interface QRStatusResponse {
-  status: "wait" | "scaned" | "confirmed" | "expired" | "scaned_but_redirect";
+  status:
+    | "wait"
+    | "scaned"
+    | "confirmed"
+    | "expired"
+    | "scaned_but_redirect"
+    | "need_verifycode"
+    | "confirmed_but_need_verifycode"
+    | "verify_code_blocked"
+    | "binded_redirect";
   bot_token?: string;
   ilink_bot_id?: string;
   baseurl?: string;
@@ -269,8 +300,17 @@ export interface WeixinProtocolOptions {
   routeTag?: string | number;
   fetchFn?: WeixinFetch;
   channelVersion?: string;
+  botAgent?: string;
+  trustedApiOrigins?: readonly string[];
 }
 
 export interface WeixinApiOptions {
   timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface WeixinSendMessageResp {
+  message_id?: string;
+  ret?: number;
+  errcode?: number;
 }

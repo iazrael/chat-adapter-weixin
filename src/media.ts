@@ -69,7 +69,10 @@ export async function attachmentToBuffer(
   if (typeof Blob !== "undefined" && attachment.data instanceof Blob) {
     return Buffer.from(await attachment.data.arrayBuffer());
   }
-  if (attachment.fetchData) return await attachment.fetchData();
+  if (attachment.fetchData) {
+    const data = await attachment.fetchData();
+    return Buffer.isBuffer(data) ? data : Buffer.from(data);
+  }
   if (attachment.url?.startsWith("http://") || attachment.url?.startsWith("https://")) {
     const res = await fetchFn(attachment.url);
     if (!res.ok) {
@@ -285,7 +288,8 @@ export function attachmentFromMessageItem(params: {
       // Decrypt to SILK, then transcode to WAV via silk-wasm. If silk-wasm is
       // unavailable (optional dep) or decoding fails, fall back to raw SILK.
       fetchData: async () => {
-        const silk = await base.fetchData!();
+        const data = await base.fetchData!();
+        const silk = Buffer.isBuffer(data) ? data : Buffer.from(data);
         const wav = await silkToWav(silk);
         return wav ?? silk;
       },

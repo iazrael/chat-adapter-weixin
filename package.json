@@ -1,6 +1,6 @@
 {
-  "name": "chat-adapter-weixin",
-  "version": "0.1.4",
+  "name": "@iazrael/chat-adapter-weixin",
+  "version": "0.2.0-beta.1",
   "description": "Weixin iLink bot adapter for Chat SDK",
   "type": "module",
   "main": "./dist/index.js",
@@ -18,37 +18,36 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE.tencent",
+    "examples"
   ],
   "scripts": {
     "build": "tsup",
     "clean": "rm -rf dist coverage",
-    "prepare": "tsup",
     "test": "vitest run --coverage",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
-    "chat": "^4.31.0"
+    "chat": "4.49.0"
   },
   "dependencies": {
-    "@chat-adapter/shared": "^4.31.0",
+    "@chat-adapter/shared": "4.49.0",
     "qrcode-terminal": "^0.12.0"
   },
-  "optionalDependencies": {
-    "silk-wasm": "^3.7.1"
-  },
   "devDependencies": {
-    "@chat-adapter/state-memory": "^4.31.0",
+    "@chat-adapter/state-memory": "4.49.0",
     "@types/node": "^24.0.0",
-    "@vitest/coverage-v8": "^4.0.0",
-    "chat": "^4.31.0",
+    "@vitest/coverage-v8": "4.1.12",
+    "chat": "4.49.0",
     "tsup": "^8.3.5",
     "typescript": "^5.7.0",
-    "vitest": "^4.0.0"
+    "vitest": "4.1.12"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13.0"
   },
   "publishConfig": {
     "access": "public"
