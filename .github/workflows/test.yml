@@ -23,4 +23,5 @@ jobs:
       - run: npm run build
       - run: node examples/offline.mjs
       - run: node examples/restart-receipt.mjs
-      - run: npm pack --dry-run --ignore-scripts
+      - run: npm run test:package
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24

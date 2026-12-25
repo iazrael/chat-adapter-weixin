@@ -109,7 +109,7 @@ try {
     if (controller.signal.aborted) return;
     try {
       await thread.post(fixedReply);
-      console.error("固定测试回复已提交；请在手机确认收到。");
+      if (live) console.error("固定测试回复已提交；请在手机确认收到。");
     } catch {
       console.error("回复失败或结果不明；不会自动重发。");
     }

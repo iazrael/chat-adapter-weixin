@@ -12,7 +12,18 @@ node examples/restart-receipt.mjs
 npm pack --ignore-scripts
 ```
 
-在另一个项目安装生成的 `.tgz` 和 `chat@4.49.0`，不要安装 npm 上同名但不同维护者的无 scope 包。`examples/offline.mjs` 不读微信账号也不访问微信。
+在源码目录运行 `npm run test:package`：重新构建、打包、在临时空白宿主安装 tarball，验证 ESM 导出、TypeScript 声明、CLI、真实 SDK 离线收发及 SQLite 重启。它不会登录微信或发布 npm；安装依赖时可能访问 npm。回执和测试安装目录用后清除。
+
+测试宿主可在自己的项目目录安装，不用复制任何协议源码：
+
+```sh
+npm install --save-exact /absolute/path/iazrael-chat-adapter-weixin-0.2.0-beta.1.tgz chat@4.49.0
+# 仅运行随包示例时需要这个内存状态适配器；生产使用宿主自己的持久 StateAdapter。
+npm install --save-dev --save-exact @chat-adapter/state-memory@4.49.0
+node node_modules/@iazrael/chat-adapter-weixin/examples/offline.mjs
+```
+
+临时 tarball 路径仅用于试接，不应提交为生产依赖。待 scope 确认可发布且候选通过真实微信验收，再切换到确定版本的 scoped npm 包；不要安装无 scope 的同名包。
 
 ## 接入私聊文本
 

@@ -21,14 +21,16 @@
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "LICENSE.tencent",
-    "examples"
+    "examples",
+    "docs/设计/微信适配器.md"
   ],
   "scripts": {
     "build": "tsup",
     "clean": "rm -rf dist coverage",
     "test": "vitest run --coverage",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:package": "node scripts/check-package.mjs"
   },
   "peerDependencies": {
     "chat": "4.49.0"
