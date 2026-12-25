@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Chat } from "chat";
 import { createMemoryState } from "@chat-adapter/state-memory";
 import qrcode from "qrcode-terminal";
-import { createWeixinAdapter, startWeixinLogin } from "@iazrael/chat-adapter-weixin";
+import { createWeixinAdapter, startWeixinLogin } from "@azrael/chat-adapter-weixin";
 
 const args = process.argv.slice(2);
 if (args.some(a => a !== "--live" && a !== "--verify-pin")) {

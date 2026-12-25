@@ -32,7 +32,7 @@ try {
   await access(join(host, "node_modules/.bin", process.platform === "win32" ? "weixin-chat-adapter.cmd" : "weixin-chat-adapter"));
   await copyFile(join(root, "scripts/consumer-fixture.mjs"), join(host, "smoke.mjs"));
   await writeFile(join(host, "host.mts"), `
-import { createWeixinAdapter, type WeixinDurableInbound, type WeixinAdapterConfig } from "@iazrael/chat-adapter-weixin";
+import { createWeixinAdapter, type WeixinDurableInbound, type WeixinAdapterConfig } from "@azrael/chat-adapter-weixin";
 const persist: WeixinDurableInbound = async ({ accountId, eventId, message }) => { void [accountId, eventId, message.text]; };
 const config: WeixinAdapterConfig = { accountId: "fixture", ownerId: "owner", token: "synthetic", durableInbound: persist };
 const adapter = createWeixinAdapter(config);

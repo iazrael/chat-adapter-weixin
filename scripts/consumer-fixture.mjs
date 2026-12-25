@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { Chat } from "chat";
 import { createMemoryState } from "@chat-adapter/state-memory";
-import { createWeixinAdapter, encodeThreadId, WeixinSendError } from "@iazrael/chat-adapter-weixin";
+import { createWeixinAdapter, encodeThreadId, WeixinSendError } from "@azrael/chat-adapter-weixin";
 
 let revoked = false, sends = 0;
 const receipts = [];

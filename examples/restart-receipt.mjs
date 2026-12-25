@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Chat } from "chat";
 import { createMemoryState } from "@chat-adapter/state-memory";
-import { createWeixinAdapter } from "@iazrael/chat-adapter-weixin";
+import { createWeixinAdapter } from "@azrael/chat-adapter-weixin";
 import { createDurableReceipt } from "./durable-inbox.mjs";
 const dir = await mkdtemp(join(tmpdir(), "weixin-fixture-"));
 const file = join(dir, "inbox.sqlite");

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { Chat } from "chat";
 import { createMemoryState } from "@chat-adapter/state-memory";
-import { createWeixinAdapter, encodeThreadId, decodeThreadId } from "@iazrael/chat-adapter-weixin";
+import { createWeixinAdapter, encodeThreadId, decodeThreadId } from "@azrael/chat-adapter-weixin";
 
 const accountId = "fixture@im.bot",
   userId = "peer@im.wechat";

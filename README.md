@@ -1,4 +1,4 @@
-# @iazrael/chat-adapter-weixin
+# @azrael/chat-adapter-weixin
 
 独立的 [Chat SDK](https://chat-sdk.dev/) 微信私聊适配器。协议对齐腾讯 [v3.0.0-beta-1，6486fd1f](https://github.com/Tencent/openclaw-weixin/tree/6486fd1f86502951a6045ac720f7f796b21691a3)，不依赖 OpenClaw，不含 CloudCLI 业务。候选包尚未发布到 npm；使用真实微信前需验证自己的接入资格。
 
@@ -17,10 +17,10 @@ npm pack --ignore-scripts
 测试宿主可在自己的项目目录安装，不用复制任何协议源码：
 
 ```sh
-npm install --save-exact /absolute/path/iazrael-chat-adapter-weixin-0.2.0-beta.1.tgz chat@4.49.0
+npm install --save-exact /absolute/path/azrael-chat-adapter-weixin-0.2.0-beta.1.tgz chat@4.49.0
 # 仅运行随包示例时需要这个内存状态适配器；生产使用宿主自己的持久 StateAdapter。
 npm install --save-dev --save-exact @chat-adapter/state-memory@4.49.0
-node node_modules/@iazrael/chat-adapter-weixin/examples/offline.mjs
+node node_modules/@azrael/chat-adapter-weixin/examples/offline.mjs
 ```
 
 临时 tarball 路径仅用于试接，不应提交为生产依赖。待 scope 确认可发布且候选通过真实微信验收，再切换到确定版本的 scoped npm 包；不要安装无 scope 的同名包。
@@ -30,7 +30,7 @@ node node_modules/@iazrael/chat-adapter-weixin/examples/offline.mjs
 ```ts
 import { Chat } from 'chat';
 import { createMemoryState } from '@chat-adapter/state-memory';
-import { createWeixinAdapter } from '@iazrael/chat-adapter-weixin';
+import { createWeixinAdapter } from '@azrael/chat-adapter-weixin';
 
 // hostCredentials 是你在扫码后保存到 secret manager 的结果；不要记录或回显它。
 if (!hostCredentials.userId) throw new Error("请先在宿主绑定允许私聊的微信身份");
