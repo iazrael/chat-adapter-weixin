@@ -8,6 +8,8 @@ export const DEFAULT_BOT_USERNAME = "weixin-bot";
 export const ADAPTER_NAME = "weixin";
 
 export interface WeixinAdapterConfig {
+  /** Explicit opt-in; default remains text only. */
+  mediaEnabled?: boolean;
   ownerId?: string;
   durableInbound?: WeixinDurableInbound;
   onConnectionState?: (state: WeixinConnectionState) => void;
@@ -32,6 +34,8 @@ export interface WeixinPollingConfig {
 }
 
 export interface ResolvedWeixinAdapterConfig {
+  /** Explicit opt-in; default remains text only. */
+  mediaEnabled?: boolean;
   ownerId?: string;
   durableInbound?: WeixinDurableInbound;
   onConnectionState?: (state: WeixinConnectionState) => void;

@@ -45,6 +45,7 @@ export function resolveConfig(config: WeixinAdapterConfig = {}): ResolvedWeixinA
   return {
     accountId,
     token,
+    mediaEnabled: config.mediaEnabled === true,
     ownerId: config.ownerId,
     trustedApiOrigins: config.trustedApiOrigins,
     durableInbound: config.durableInbound,
