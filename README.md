@@ -40,9 +40,29 @@ await bot.initialize();
 
 普通回调适合本地体验，不保证崩溃后可靠投递；`createMemoryState()` 重启即丢状态。生产宿主应提供持久 StateAdapter 和 `durableInbound`。后者**替代**普通入站回调：见 `examples/durable-inbox.mjs`，按账号和稳定事件 ID 幂等落库后再返回；数据落库失败抛错，游标不越过本批。Agent 应从已入库消息另行调度，不应在收据回调等待模型或重复执行。不同进程/实例不要争抢同一账号。Context token、StateAdapter 和消息文本也是私密数据；不要记录、跨账号复用或放进工作区。
 
+## 实验：私聊媒体
+
+默认仍为纯文本。显式设置 `mediaEnabled: true` 后，实时 DM 或 `durableInbound` 可读 `message.attachments`。**先校验发信人和消息权限**，再按顺序调用每个附件的 `await attachment.fetchData()`。仅处理可信微信 CDN、已加密的附件；不会访问联系人给的任意网址。文件名只供展示，不作本地路径，附件不要自动执行。
+
+| 能力 | 入站 | 出站 |
+|---|---|---|
+| 图片、文件、视频 | 延迟下载并解密 | 原始字节上传，每次一件 |
+| 微信语音 | 有平台转写时取文本；否则只返回原始 SILK，音频类型为 `audio/silk` | 不生成微信语音条；音频文件可作为普通文件发送 |
+
+```ts
+// 数据来自宿主已授权的文件选择，而非用户给出的可访问 URL。
+await thread.post({ raw: "", files: [{filename: "photo.png", mimeType: "image/png", data: bytes}] });
+// 持久出件用同一 sendId 对账；结果 uncertain 时不要用新 ID 重发。
+await weixin.postMedia(thread.id, {filename: "report.pdf", data: pdf}, {sendId: outboxId});
+```
+
+- 只收发单件不超过 8 MiB 的媒体；30 秒 CDN 请求时限，同账号最多一个下载和一个待发送媒体。仅接受本地 Buffer/Blob（FileUpload 也可用 ArrayBuffer）。不允许 URL 附件、混合说明文字或一次传多个；文字请独立发。一律拒绝重定向。除非后续双人审查并固定增加允许的 CDN 源，否则其他区域源或未加密资源会被拒绝。
+- **持久收件**：下载链接、解密密钥只保存在当前消息的函数闭包，不进入 SDK 的 raw、队列或普通状态。示例 SQLite 收件箱只存文本。如果需要可靠附件，宿主必须在 `durableInbound` 返回前把获准接收的附件存入自己的私有存储，并按 eventId 去重；重启后无法从已序列化的 SDK 描述符重建下载。普通 SDK 实时 handler 可读附件，但不保证跨进程排队后还能下载。
+- 已做离线 Chat SDK 收发、重放和失败验证；实际账号的媒体权限、地区 CDN、手机表现尚待自愿扫码验证。遵循上游媒体格式，不宣称协议提供端到端完整性认证。
+
 ## 能力边界
 
-- V1 面向官方 iLink 私聊文本，不承诺群聊、消息编辑、删除、远程历史、媒体或伪流式更新；请求腾讯成功只代表平台受理，不等于手机实际收到。
+- V1 面向官方 iLink 私聊文本，不承诺群聊、消息编辑、删除、远程历史或伪流式更新；媒体仅限下述实验能力；请求腾讯成功只代表平台受理，不等于手机实际收到。
 - 超时等投递结果不明，不应自动重试，更不能重新执行 Agent。登录遇到 PIN、实名或权限阻断，交由操作者按官方流程处理，不跳过验证。
 - 完整计划与验收门槛见 [设计文档](docs/设计/微信适配器.md)；来源、版权及协议升级方式见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md)。
 

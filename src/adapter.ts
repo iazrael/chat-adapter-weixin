@@ -16,6 +16,15 @@ import type {
   WebhookOptions,
 } from "chat";
 import { ConsoleLogger, Message, NotImplementedError } from "chat";
+import {
+  attachmentFromMessageItem,
+  attachmentToBuffer,
+  fileUploadToBuffer,
+  inferUploadKind,
+  safeFilename,
+  uploadedToMessageItem,
+  uploadBufferToWeixin,
+} from "./media.js";
 import { resolveConfig } from "./config.js";
 import { WeixinFormatConverter } from "./format-converter.js";
 import {
@@ -59,6 +68,9 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
   readonly persistThreadHistory = true;
 
   private readonly config: ResolvedWeixinAdapterConfig;
+  private readonly fetchFn: WeixinFetch;
+  private loadingAttachment = false;
+  private mediaSendPending = false;
   private readonly converter = new WeixinFormatConverter();
   private readonly protocol: WeixinProtocolClient;
 
@@ -81,6 +93,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
 
   constructor(config: InternalConfig = {}) {
     this.config = resolveConfig(config);
+    this.fetchFn = config.fetchFn ?? fetch;
     this.userName = this.config.userName;
     this.logger = this.config.logger ?? new ConsoleLogger("info", ADAPTER_NAME);
     this.protocol =
@@ -249,7 +262,9 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
 
   async handleWebhook(_request: Request, _options?: WebhookOptions): Promise<Response> {
     return Response.json(
-      { error: "weixin adapter uses long-poll transport; webhook not supported" },
+      {
+        error: "weixin adapter uses long-poll transport; webhook not supported",
+      },
       { status: 501 },
     );
   }
@@ -257,7 +272,10 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
   parseMessage(raw: WeixinMessage): Message<WeixinMessage> {
     const enriched = raw as EnrichedWeixinMessage;
     const userId = getMessageUserId(raw);
-    const threadId = encodeThreadId({ accountId: this.config.accountId, userId });
+    const threadId = encodeThreadId({
+      accountId: this.config.accountId,
+      userId,
+    });
     const text = bodyFromItemList(raw.item_list);
     const isMe = Boolean(enriched.__isMe);
     const isBot = isMe || isBotMessage(raw);
@@ -268,7 +286,17 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       threadId,
       text,
       formatted: this.converter.toAst(text),
-      raw: { ...raw, context_token: undefined },
+      raw: {
+        message_id: raw.message_id,
+        client_id: raw.client_id,
+        seq: raw.seq,
+        from_user_id: raw.from_user_id,
+        to_user_id: raw.to_user_id,
+        message_type: raw.message_type,
+        message_state: raw.message_state,
+        create_time_ms: raw.create_time_ms,
+        item_list: [{ type: MessageItemType.TEXT, text_item: { text } }],
+      },
       author: {
         userId: authorUserId,
         userName: authorUserId,
@@ -295,12 +323,111 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     const files = extractFiles(message);
     const attachments = extractPostableAttachments(message);
     if (files.length || attachments.length) {
-      throw new NotImplementedError(
-        "Weixin media is disabled in this text-only release",
-        "postMessage",
-      );
+      if (!this.config.mediaEnabled)
+        throw new NotImplementedError("Weixin media is disabled", "postMessage");
+      if (files.length + attachments.length !== 1 || this.converter.renderPostable(message).trim())
+        throw new ValidationError("weixin", "Send one attachment at a time, without a caption");
+      return this.postMedia(threadId, files[0] ?? attachments[0]);
     }
     return this.postText(threadId, this.converter.renderPostable(message));
+  }
+
+  /** One binary message, no implicit caption sends. Reuse sendId only for the same file/conversation. */
+  async postMedia(
+    threadId: string,
+    file: import("chat").FileUpload | Attachment,
+    options: { sendId?: string } = {},
+  ): Promise<RawMessage<WeixinMessage>> {
+    this.assertInitialized();
+    if (!this.config.mediaEnabled) throw new ValidationError("weixin", "Weixin media is disabled");
+    const userId = this.assertThread(threadId);
+    const sendId = options.sendId ?? createClientId();
+    if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId))
+      throw new ValidationError("weixin", "Invalid send ID");
+    if (this.mediaSendPending) throw new ValidationError("weixin", "Another media send is pending");
+    this.mediaSendPending = true;
+    const run = this.sendQueue
+      .then(async () => {
+        this.assertInitialized();
+        await this.assertSessionActive();
+        const ctx = await this.state!.getContextToken(userId);
+        if (!ctx) throw new ValidationError("weixin", "No valid conversation context");
+        const buffer =
+          "filename" in file ? await fileUploadToBuffer(file) : await attachmentToBuffer(file);
+        const name = safeFilename("filename" in file ? file.filename : file.name);
+        const { kind, mediaType } = inferUploadKind(
+          file.mimeType,
+          "type" in file ? file.type : undefined,
+        );
+        const digest = crypto
+          .createHash("sha256")
+          .update(JSON.stringify(["media", kind, name]))
+          .update(buffer)
+          .digest("hex");
+        const clientId =
+          "wx-" +
+          crypto
+            .createHash("sha256")
+            .update(JSON.stringify([this.config.accountId, userId, sendId, 0]))
+            .digest("hex");
+        if (!(await this.state!.validateSendId(userId, sendId, digest)))
+          throw new ValidationError("weixin", "Send ID reused with different content");
+        const prior = await this.state!.sentStatus(clientId);
+        const result = (id?: string): RawMessage<WeixinMessage> => ({
+          id: id ?? clientId,
+          threadId,
+          raw: {
+            message_id: id,
+            client_id: clientId,
+            to_user_id: userId,
+            message_type: MessageType.BOT,
+          },
+        });
+        if (prior) {
+          if (prior.digest !== digest)
+            throw new ValidationError("weixin", "Send ID reused with different content");
+          if (prior.status === "accepted") return result(prior.messageId);
+          throw new WeixinSendError(
+            prior.status === "rejected" ? "rejected" : "uncertain",
+            sendId,
+            0,
+          );
+        }
+        let uploaded;
+        try {
+          uploaded = await uploadBufferToWeixin({
+            protocol: this.protocol,
+            fetchFn: this.fetchFn,
+            cdnBaseUrl: this.config.cdnBaseUrl,
+            toUserId: userId,
+            buffer,
+            mediaType,
+            signal: this.abortController!.signal,
+          });
+        } catch (e) {
+          if (e instanceof WeixinProtocolError && (e.errcode === -14 || e.ret === -14))
+            await this.pauseSession();
+          throw new ValidationError(
+            "weixin",
+            "Weixin media upload did not complete; message not submitted",
+          );
+        }
+        const raw = await this.sendItems(
+          userId,
+          [uploadedToMessageItem({ uploaded, kind, fileName: name })],
+          ctx,
+          clientId,
+          sendId,
+          0,
+          digest,
+        );
+        return result(raw.message_id != null ? String(raw.message_id) : undefined);
+      })
+      .finally(() => {
+        this.mediaSendPending = false;
+      });
+    this.sendQueue = run.catch(() => undefined);
+    return run;
   }
 
   /** Stable optional sendId is scoped to account and conversation. Unknown results must be reconciled. */
@@ -477,7 +604,10 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       try {
         const until = Math.max(this.localPauseUntil, await this.state!.pauseUntil());
         if (until > Date.now()) {
-          this.reportState({ status: "reauthorization-required", retryAt: until });
+          this.reportState({
+            status: "reauthorization-required",
+            retryAt: until,
+          });
           await sleep(until - Date.now(), signal);
           continue;
         }
@@ -581,10 +711,11 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     )
       return;
     const userId = raw.from_user_id!;
-    // V1 accepts text only; never fetch attachment URLs or deliver unsupported media.
+    // Filter account, sender and conversation before constructing any attachment capability.
     if (
       !Array.isArray(raw.item_list) ||
-      !raw.item_list.some((item) => item?.type === MessageItemType.TEXT)
+      (!this.config.mediaEnabled &&
+        !raw.item_list.some((item) => item?.type === MessageItemType.TEXT))
     )
       return;
     if (raw.message_id == null && !raw.client_id && raw.seq == null) {
@@ -593,7 +724,11 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     const eventId = this.eventId(raw, userId);
     if (await this.state.received(eventId)) return;
     const text = bodyFromItemList(
-      raw.item_list.filter((item) => item?.type === MessageItemType.TEXT),
+      raw.item_list.filter(
+        (item) =>
+          item?.type === MessageItemType.TEXT ||
+          (this.config.mediaEnabled && item?.type === MessageItemType.VOICE),
+      ),
     );
     const enriched = this.state.enrichMessage(
       {
@@ -610,10 +745,37 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       false,
     );
     const parsed = this.parseMessage(enriched);
-    if (!parsed.text.trim()) return;
+    if (this.config.mediaEnabled) {
+      // Descriptors are closures tied to this authorized message and connection. No key/token in raw or fetchMetadata.
+      for (const item of raw.item_list) {
+        if (!item) continue;
+        const attachment = attachmentFromMessageItem({
+          item,
+          cdnBaseUrl: this.config.cdnBaseUrl,
+          fetchFn: this.fetchFn,
+          signal: this.abortController!.signal,
+          gate: async (run) => {
+            if (this.loadingAttachment)
+              throw new ValidationError("weixin", "Another attachment download is active");
+            this.loadingAttachment = true;
+            try {
+              await this.assertSessionActive();
+              return await run();
+            } finally {
+              this.loadingAttachment = false;
+            }
+          },
+        });
+        if (attachment) parsed.attachments.push(attachment);
+      }
+    }
+    if (!parsed.text.trim() && !parsed.attachments.length) return;
     if (typeof raw.context_token === "string" && raw.context_token)
       await this.state.setContextToken(userId, raw.context_token);
-    const threadId = encodeThreadId({ accountId: this.config.accountId, userId });
+    const threadId = encodeThreadId({
+      accountId: this.config.accountId,
+      userId,
+    });
     if (this.config.durableInbound) {
       await this.config.durableInbound({
         accountId: this.config.accountId,
@@ -638,6 +800,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     clientId: string,
     sendId: string,
     index: number,
+    contentDigest?: string,
   ): Promise<WeixinMessage> {
     const raw: WeixinMessage = {
       from_user_id: "",
@@ -649,7 +812,8 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       context_token: contextToken,
       create_time_ms: Date.now(),
     };
-    const digest = crypto.createHash("sha256").update(JSON.stringify(itemList)).digest("hex");
+    const digest =
+      contentDigest ?? crypto.createHash("sha256").update(JSON.stringify(itemList)).digest("hex");
     await this.assertSessionActive();
     if (!(await this.state!.claimSend(clientId, digest))) {
       const prior = await this.state!.sentStatus(clientId);
@@ -692,7 +856,12 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
   }
 
   rehydrateAttachment(attachment: Attachment): Attachment {
-    return { ...attachment, url: undefined, fetchMetadata: undefined, fetchData: undefined };
+    return {
+      ...attachment,
+      url: undefined,
+      fetchMetadata: undefined,
+      fetchData: undefined,
+    };
   }
 
   private assertUser(userId: string): void {
