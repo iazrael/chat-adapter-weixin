@@ -44,7 +44,11 @@ describe("uploadedToMessageItem aes_key encoding", () => {
   });
 
   it("encodes file aes_key as base64 of the 32-char hex string", () => {
-    const item = uploadedToMessageItem({ uploaded, kind: "file", fileName: "doc.pdf" });
+    const item = uploadedToMessageItem({
+      uploaded,
+      kind: "file",
+      fileName: "doc.pdf",
+    });
     const aesKey = item.file_item!.media!.aes_key!;
     expect(parseAesKey(aesKey)).toEqual(Buffer.from(keyHex, "hex"));
     // Wire format the WeChat client expects for files: base64 of the ASCII hex.
@@ -55,7 +59,7 @@ describe("uploadedToMessageItem aes_key encoding", () => {
 describe("voice message handling", () => {
   it("skips the audio attachment when the server provides a transcription", () => {
     const attachment = attachmentFromMessageItem({
-      cdnBaseUrl: "https://cdn.example/c2c",
+      cdnBaseUrl: "https://novac2c.cdn.weixin.qq.com/c2c",
       item: {
         type: MessageItemType.VOICE,
         voice_item: {
@@ -67,7 +71,7 @@ describe("voice message handling", () => {
     expect(attachment).toBeNull();
   });
 
-  it("decrypts the SILK payload and exposes it as audio when there is no text", async () => {
+  it("exposes raw SILK as audio/silk, not WAV, when there is no transcript", async () => {
     const keyHex = "00112233445566778899aabbccddeeff";
     // voice/file/video carry aes_key as base64 of the 32-char hex string.
     const aesKey = Buffer.from(keyHex, "ascii").toString("base64");
@@ -76,16 +80,19 @@ describe("voice message handling", () => {
     const fetchFn = vi.fn(async () => new Response(new Uint8Array(ciphertext), { status: 200 }));
 
     const attachment = attachmentFromMessageItem({
-      cdnBaseUrl: "https://cdn.example/c2c",
+      cdnBaseUrl: "https://novac2c.cdn.weixin.qq.com/c2c",
       fetchFn,
       item: {
         type: MessageItemType.VOICE,
-        voice_item: { media: { encrypt_query_param: "voice-param", aes_key: aesKey } },
+        voice_item: {
+          encode_type: 6,
+          media: { encrypt_query_param: "voice-param", aes_key: aesKey },
+        },
       },
     });
 
     expect(attachment?.type).toBe("audio");
-    // silk-wasm cannot decode the fixture, so fetchData falls back to raw SILK.
+    expect(attachment?.mimeType).toBe("audio/silk");
     await expect(attachment?.fetchData?.()).resolves.toEqual(silk);
   });
 });

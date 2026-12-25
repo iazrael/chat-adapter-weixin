@@ -10,10 +10,10 @@ describe("Weixin thread IDs", () => {
     expect(decodeThreadId(encoded)).toEqual(data);
   });
 
-  it("derives channel ID from account ID", () => {
+  it("uses the full DM identity as the channel ID", () => {
     const encoded = encodeThreadId({ accountId: "abc@im.bot", userId: "u@im.wechat" });
 
-    expect(channelIdFromThreadId(encoded)).toBe("weixin:YWJjQGltLmJvdA");
+    expect(channelIdFromThreadId(encoded)).toBe(encoded);
   });
 
   it("rejects invalid formats", () => {
@@ -21,4 +21,11 @@ describe("Weixin thread IDs", () => {
     expect(() => decodeThreadId("weixin:only-one-segment")).toThrow(/Invalid Weixin thread ID/);
     expect(() => decodeThreadId("weixin:%%%%:dXNlcg")).toThrow(/Invalid base64url segment/);
   });
+});
+
+it("omits malformed identities from errors and rejects oversized identifiers", () => {
+  const secret = "not-an-error-field";
+  expect(() => decodeThreadId("weixin:" + secret + ":invalid%")).toThrow(/Invalid/);
+  try { decodeThreadId(secret); } catch (err) { expect(String(err)).not.toContain(secret); }
+  expect(() => encodeThreadId({ accountId: "acc", userId: "a".repeat(513) })).toThrow();
 });

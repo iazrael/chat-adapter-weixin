@@ -1,131 +1,142 @@
 #!/usr/bin/env node
-import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import qrcode from "qrcode-terminal";
 import { startWeixinLogin } from "./login.js";
-import type { WeixinLoginResult } from "./types.js";
+import { saveLocalCredentials } from "./local-credentials.js";
 
 interface CliOptions {
-  json: boolean;
-  env: boolean;
   save: boolean;
   stateDir: string;
   botType?: string;
   timeoutMs?: number;
+  otherOwner: boolean;
+  verifyPin: boolean;
+  trustedApiOrigins: string[];
 }
 
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
-  if (!command || command === "help" || command === "--help" || command === "-h") {
+  if (!command || ["help", "--help", "-h"].includes(command)) {
     printHelp();
     return;
   }
-  if (command !== "login") {
-    throw new Error(`Unknown command: ${command}`);
-  }
+  if (command !== "login") throw new Error("Unknown command");
   const options = parseLoginArgs(args);
-  const result = await startWeixinLogin({
-    botType: options.botType,
-    timeoutMs: options.timeoutMs,
-    verbose: true,
-    onQRCode: (url) => {
-      process.stderr.write("\nScan this QR code with Weixin:\n\n");
-      qrcode.generate(url, { small: true }, (output) => {
-        process.stderr.write(`${output}\n`);
-      });
-      process.stderr.write(`\nIf the QR code does not render, open this URL:\n${url}\n\n`);
-    },
-  });
-  process.stderr.write("\nWeixin login succeeded.\n");
-
-  if (options.save) {
-    await saveCredentials(options.stateDir, result);
-    process.stderr.write(`Saved credentials to ${credentialPath(options.stateDir, result.accountId)}\n`);
+  if (!options.save)
+    throw new Error("Select --save explicitly; credentials are never printed to logs or stdout");
+  if (process.platform === "win32") throw new Error("Use a host credential store on Windows");
+  if (!process.stdin.isTTY || !process.stderr.isTTY)
+    throw new Error("Interactive terminal required; use library callbacks for hosts");
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  process.once("SIGINT", cancel);
+  const qr = (content: string, label: string) => {
+    process.stderr.write("\n" + label + "\n");
+    qrcode.generate(content, { small: true }, (output) => process.stderr.write(output + "\n"));
+  };
+  try {
+    const result = await startWeixinLogin({
+      botType: options.botType,
+      timeoutMs: options.timeoutMs,
+      trustedApiOrigins: options.trustedApiOrigins,
+      bindOwnerMode: options.otherOwner ? "other" : "self",
+      verifyPin: options.verifyPin,
+      signal: controller.signal,
+      onQRCode: (content) => qr(content, "Scan this QR code with Weixin."),
+      onRealNameQRCode: (content) =>
+        qr(content, "Scan to complete the required real-name authorization."),
+      onVerifyCode: async ({ retry, signal }) => {
+        // Use a terminal input with echo disabled, and restore the mode on every exit.
+        const terminal = process.stdin;
+        const previous = terminal.isRaw;
+        if (!terminal.isTTY) throw new Error("Interactive PIN entry required");
+        terminal.setRawMode(true);
+        process.stderr.write(
+          retry ? "\nPIN did not match. Enter the new PIN: " : "\nEnter the PIN shown in Weixin: ",
+        );
+        try {
+          return await new Promise<string>((resolve, reject) => {
+            let digits = "";
+            const cleanup = () => {
+              terminal.removeListener("data", onData);
+              signal.removeEventListener("abort", onAbort);
+              terminal.pause();
+            };
+            const onAbort = () => {
+              cleanup();
+              reject(new Error("PIN input cancelled"));
+            };
+            const onData = (data: Buffer) => {
+              for (const char of data.toString()) {
+                if (char === "\u0003") {
+                  controller.abort();
+                  return;
+                }
+                if (char === "\r" || char === "\n") {
+                  cleanup();
+                  resolve(digits);
+                  return;
+                }
+                if (char === "\u007f" || char === "\b") digits = digits.slice(0, -1);
+                else if (/\d/.test(char) && digits.length < 16) digits += char;
+              }
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+            terminal.on("data", onData);
+            terminal.resume();
+            if (signal.aborted) onAbort();
+          });
+        } finally {
+          terminal.setRawMode(previous);
+          process.stderr.write("\n");
+        }
+      },
+      saveCredentials: async (credentials, signal) => {
+        signal.throwIfAborted();
+        await saveLocalCredentials(options.stateDir, credentials, signal);
+      },
+    });
+    process.stderr.write(
+      "\nWeixin login succeeded. Credentials saved in the selected state directory.\n",
+    );
+    void result;
+  } finally {
+    process.removeListener("SIGINT", cancel);
   }
-
-  if (options.json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    return;
-  }
-
-  printEnv(result);
 }
 
 function parseLoginArgs(args: string[]): CliOptions {
   const options: CliOptions = {
-    json: false,
-    env: false,
     save: false,
     stateDir: path.join(os.homedir(), ".chat-adapter-weixin"),
+    otherOwner: false,
+    verifyPin: false,
+    trustedApiOrigins: [],
   };
-  for (let i = 0; i < args.length; i += 1) {
+  for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === "--json") options.json = true;
-    else if (arg === "--env") options.env = true;
-    else if (arg === "--save") options.save = true;
-    else if (arg === "--state-dir") options.stateDir = requireValue(args, ++i, arg);
-    else if (arg === "--bot-type") options.botType = requireValue(args, ++i, arg);
-    else if (arg === "--timeout-ms") options.timeoutMs = Number(requireValue(args, ++i, arg));
-    else throw new Error(`Unknown option: ${arg}`);
-  }
-  if (!options.json && !options.env) {
-    options.env = true;
+    if (arg === "--save") options.save = true;
+    else if (arg === "--other-owner") options.otherOwner = true;
+    else if (arg === "--verify-pin") options.verifyPin = true;
+    else if (arg === "--state-dir") options.stateDir = value(args, ++i);
+    else if (arg === "--bot-type") options.botType = value(args, ++i);
+    else if (arg === "--timeout-ms") options.timeoutMs = Number(value(args, ++i));
+    else if (arg === "--trusted-api-origin") options.trustedApiOrigins.push(value(args, ++i));
+    else throw new Error("Unknown or unsafe option; run help");
   }
   return options;
 }
-
-function requireValue(args: string[], index: number, flag: string): string {
-  const value = args[index];
-  if (!value) throw new Error(`${flag} requires a value`);
-  return value;
+function value(args: string[], i: number): string {
+  if (!args[i] || args[i].startsWith("--")) throw new Error("Option requires a value");
+  return args[i];
 }
-
-function printEnv(result: WeixinLoginResult): void {
-  process.stdout.write(`export WEIXIN_ACCOUNT_ID=${shellQuote(result.accountId)}\n`);
-  process.stdout.write(`export WEIXIN_BOT_TOKEN=${shellQuote(result.token)}\n`);
-  process.stdout.write(`export WEIXIN_BASE_URL=${shellQuote(result.baseUrl)}\n`);
-  if (result.userId) {
-    process.stdout.write(`export WEIXIN_USER_ID=${shellQuote(result.userId)}\n`);
-  }
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-async function saveCredentials(stateDir: string, result: WeixinLoginResult): Promise<void> {
-  const filePath = credentialPath(stateDir, result.accountId);
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, `${JSON.stringify({ ...result, savedAt: new Date().toISOString() }, null, 2)}\n`, {
-    mode: 0o600,
-  });
-  await fs.chmod(filePath, 0o600).catch(() => undefined);
-}
-
-function credentialPath(stateDir: string, accountId: string): string {
-  return path.join(stateDir, "accounts", `${sanitizeFileName(accountId)}.json`);
-}
-
-function sanitizeFileName(value: string): string {
-  return value.replace(/[^a-zA-Z0-9._-]/g, "-");
-}
-
 function printHelp(): void {
-  process.stdout.write(`Usage:
-  weixin-chat-adapter login [--env|--json] [--save] [--state-dir DIR]
-
-Options:
-  --env             Print exportable WEIXIN_* variables (default)
-  --json            Print credentials as JSON
-  --save            Save credentials for local development only
-  --state-dir DIR   Directory used with --save
-  --bot-type TYPE   Weixin iLink bot type (default: 3)
-  --timeout-ms MS   Login timeout in milliseconds
-`);
+  process.stdout.write(
+    "Usage: weixin-chat-adapter login --save [--state-dir DIR] [--other-owner] [--verify-pin] [--trusted-api-origin HTTPS_ORIGIN] [--timeout-ms MS]\nCredentials are saved locally, never printed. For an existing binding, use the existing private credential file.\n",
+  );
 }
-
 main().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  process.stderr.write((error instanceof Error ? error.message : "Weixin login failed") + "\n");
   process.exitCode = 1;
 });

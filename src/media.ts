@@ -12,7 +12,95 @@ import {
   type WeixinFetch,
 } from "./types.js";
 import type { WeixinProtocolClient } from "./protocol.js";
-import { silkToWav } from "./silk.js";
+export const MAX_MEDIA = 8 * 1024 * 1024;
+const CDN = new URL(DEFAULT_CDN_BASE_URL).origin;
+const invalid = (msg: string) => new ValidationError("weixin", msg);
+
+/** A sanitized classification for durable inbox implementations; no URL, key, or raw cause. */
+export class WeixinMediaError extends Error {
+  constructor(readonly outcome: "permanent" | "retryable" | "cancelled", readonly code: string) {
+    super(`Weixin attachment ${outcome}: ${code}`);
+    this.name = "WeixinMediaError";
+  }
+}
+function cdnUrl(raw: string): string {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw invalid("Invalid Weixin media endpoint");
+  }
+  if (
+    raw.length > 16384 ||
+    /[\\\s]/.test(raw) ||
+    u.origin !== CDN ||
+    u.username ||
+    u.password ||
+    u.hash ||
+    !raw.startsWith(CDN + "/")
+  )
+    throw invalid("Untrusted Weixin media endpoint");
+  return u.href;
+}
+export function safeFilename(input?: unknown): string {
+  const leaf = (typeof input === "string" ? input : "")
+    .normalize("NFC")
+    .split(/[\\/]/)
+    .pop()!
+    .replace(/[\p{C}<>:"|?*]/gu, "_")
+    .replace(/^[. ]+|[. ]+$/g, "")
+    .slice(0, 100);
+  return !leaf || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(leaf)
+    ? "attachment.bin"
+    : leaf;
+}
+function sized(n: number) {
+  if (!Number.isSafeInteger(n) || n <= 0 || n > MAX_MEDIA)
+    throw invalid("Weixin media size outside local limit");
+}
+function timeout(signal?: AbortSignal) {
+  return AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]);
+}
+async function readCapped(res: Response, max: number, signal: AbortSignal) {
+  const cancel = () => {
+    void res.body?.cancel().catch(() => {});
+  };
+  if (res.status === 408 || res.status === 429 || res.status >= 500) {
+    cancel();
+    throw new WeixinMediaError("retryable", "cdn-unavailable");
+  }
+  if (!res.ok || !res.body || Number(res.headers.get("content-length")) > max) {
+    cancel();
+    throw invalid("Weixin media response refused");
+  }
+  const reader = res.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0,
+    complete = false;
+  const abort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) {
+        complete = true;
+        break;
+      }
+      total += value.byteLength;
+      if (total > max) throw invalid("Weixin media exceeds byte limit");
+      if (value.byteLength) chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    if (!complete) abort();
+    signal.removeEventListener("abort", abort);
+    reader.releaseLock();
+  }
+}
 
 export function aesEcbPaddedSize(plaintextSize: number): number {
   return Math.ceil((plaintextSize + 1) / 16) * 16;
@@ -39,7 +127,10 @@ export function decryptAesEcb(ciphertext: Buffer, key: Buffer): Buffer {
  * then be parsed as hex to recover the actual 16-byte key.
  */
 export function parseAesKey(aesKeyBase64: string): Buffer {
+  if (typeof aesKeyBase64 !== "string" || aesKeyBase64.length > 44)
+    throw invalid("Malformed Weixin media key");
   const decoded = Buffer.from(aesKeyBase64, "base64");
+  if (decoded.toString("base64") !== aesKeyBase64) throw invalid("Malformed Weixin media key");
   if (decoded.length === 16) {
     return decoded;
   }
@@ -53,34 +144,24 @@ export function parseAesKey(aesKeyBase64: string): Buffer {
 }
 
 export async function fileUploadToBuffer(file: FileUpload): Promise<Buffer> {
-  if (Buffer.isBuffer(file.data)) return file.data;
-  if (file.data instanceof ArrayBuffer) return Buffer.from(file.data);
-  if (typeof Blob !== "undefined" && file.data instanceof Blob) {
+  if (Buffer.isBuffer(file.data) || file.data instanceof ArrayBuffer) {
+    sized(file.data.byteLength);
+    return Buffer.isBuffer(file.data)
+      ? Buffer.from(file.data)
+      : Buffer.from(new Uint8Array(file.data));
+  }
+  if (file.data instanceof Blob) {
+    sized(file.data.size);
     return Buffer.from(await file.data.arrayBuffer());
   }
-  throw new ValidationError("weixin", `Unsupported file data for ${file.filename}`);
+  throw invalid("Expected a local media buffer or blob");
 }
 
-export async function attachmentToBuffer(
-  attachment: Attachment,
-  fetchFn: WeixinFetch = fetch,
-): Promise<Buffer> {
-  if (Buffer.isBuffer(attachment.data)) return attachment.data;
-  if (typeof Blob !== "undefined" && attachment.data instanceof Blob) {
-    return Buffer.from(await attachment.data.arrayBuffer());
-  }
-  if (attachment.fetchData) return await attachment.fetchData();
-  if (attachment.url?.startsWith("http://") || attachment.url?.startsWith("https://")) {
-    const res = await fetchFn(attachment.url);
-    if (!res.ok) {
-      throw new ValidationError(
-        "weixin",
-        `Failed to fetch remote attachment ${attachment.url}: ${res.status}`,
-      );
-    }
-    return Buffer.from(await res.arrayBuffer());
-  }
-  throw new ValidationError("weixin", `Attachment ${attachment.name ?? ""} has no uploadable data`);
+export async function attachmentToBuffer(a: Attachment): Promise<Buffer> {
+  // Never follow caller URLs or invoke untrusted fetchData callbacks.
+  if (!Buffer.isBuffer(a.data) && !(a.data instanceof Blob))
+    throw invalid("Expected local attachment bytes");
+  return fileUploadToBuffer({ data: a.data, filename: "attachment" });
 }
 
 export async function uploadBufferToWeixin(params: {
@@ -89,26 +170,33 @@ export async function uploadBufferToWeixin(params: {
   cdnBaseUrl?: string;
   toUserId: string;
   buffer: Buffer;
+  signal?: AbortSignal;
   mediaType: (typeof UploadMediaType)[keyof typeof UploadMediaType];
 }): Promise<UploadedFileInfo> {
+  sized(params.buffer.length);
+  params.signal?.throwIfAborted();
   const filekey = crypto.randomBytes(16).toString("hex");
   const aeskey = crypto.randomBytes(16);
   const rawfilemd5 = crypto.createHash("md5").update(params.buffer).digest("hex");
   const ciphertext = encryptAesEcb(params.buffer, aeskey);
-  const uploadUrl = await params.protocol.getUploadUrl({
-    filekey,
-    media_type: params.mediaType,
-    to_user_id: params.toUserId,
-    rawsize: params.buffer.length,
-    rawfilemd5,
-    filesize: ciphertext.length,
-    no_need_thumb: true,
-    aeskey: aeskey.toString("hex"),
-  });
+  const uploadUrl = await params.protocol.getUploadUrl(
+    {
+      filekey,
+      media_type: params.mediaType,
+      to_user_id: params.toUserId,
+      rawsize: params.buffer.length,
+      rawfilemd5,
+      filesize: ciphertext.length,
+      no_need_thumb: true,
+      aeskey: aeskey.toString("hex"),
+    },
+    { signal: params.signal },
+  );
   const downloadEncryptedQueryParam = await uploadCiphertextToCdn({
     fetchFn: params.fetchFn,
     cdnBaseUrl: params.cdnBaseUrl ?? DEFAULT_CDN_BASE_URL,
     uploadUrl,
+    signal: params.signal,
     filekey,
     ciphertext,
   });
@@ -123,6 +211,7 @@ export async function uploadBufferToWeixin(params: {
 }
 
 async function uploadCiphertextToCdn(params: {
+  signal?: AbortSignal;
   uploadUrl: GetUploadUrlResp;
   filekey: string;
   cdnBaseUrl: string;
@@ -138,16 +227,21 @@ async function uploadCiphertextToCdn(params: {
     throw new ValidationError("weixin", "getUploadUrl returned no upload URL or upload_param");
   }
   const fetchFn = params.fetchFn ?? fetch;
-  const res = await fetchFn(url, {
+  const res = await fetchFn(cdnUrl(url), {
+    signal: timeout(params.signal),
+    redirect: "error",
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
     method: "POST",
     headers: { "Content-Type": "application/octet-stream" },
     body: new Uint8Array(params.ciphertext),
   });
-  if (!res.ok) {
+  void res.body?.cancel().catch(() => {});
+  if (res.status !== 200) {
     throw new ValidationError("weixin", `CDN upload failed with status ${res.status}`);
   }
   const encryptedParam = res.headers.get("x-encrypted-param");
-  if (!encryptedParam) {
+  if (!encryptedParam || encryptedParam.length > 8192) {
     throw new ValidationError("weixin", "CDN upload response missing x-encrypted-param");
   }
   return encryptedParam;
@@ -221,101 +315,111 @@ export function inferUploadKind(
   return { kind: "file", mediaType: UploadMediaType.FILE };
 }
 
+/** Only closures retain the signed capability and media key, not serialized SDK metadata. */
 export function attachmentFromMessageItem(params: {
   item: MessageItem;
   cdnBaseUrl: string;
   fetchFn?: WeixinFetch;
+  signal?: AbortSignal;
+  gate?: <T>(f: () => Promise<T>) => Promise<T>;
 }): Attachment | null {
-  // Prefer the server-side transcription when present: skip the audio download
-  // entirely (mirrors @tencent-weixin/openclaw-weixin's `!voice_item.text` gate).
-  if (params.item.type === MessageItemType.VOICE && params.item.voice_item?.text) {
-    return null;
-  }
-  const media = getMedia(params.item);
-  if (!media?.encrypt_query_param) return null;
-  const key = getAesKey(params.item, media);
-  const url = media.full_url ?? buildCdnDownloadUrl(media.encrypt_query_param, params.cdnBaseUrl);
-  const base: Omit<Attachment, "type"> = {
-    url,
-    fetchMetadata: {
-      encryptedQueryParam: media.encrypt_query_param,
-      aesKey: key?.toString("base64") ?? "",
-      cdnBaseUrl: params.cdnBaseUrl,
-    },
+  const { item } = params;
+  const meta =
+    item.type === MessageItemType.IMAGE
+      ? item.image_item
+      : item.type === MessageItemType.FILE
+        ? item.file_item
+        : item.type === MessageItemType.VIDEO
+          ? item.video_item
+          : item.type === MessageItemType.VOICE && !(typeof item.voice_item?.text === "string" && item.voice_item.text.trim())
+            ? item.voice_item
+            : undefined;
+  const media = meta?.media;
+  if (!media || typeof media !== "object" ||
+    !(typeof media.full_url === "string" && media.full_url ||
+      typeof media.encrypt_query_param === "string" && media.encrypt_query_param)) return null;
+  const kind =
+    item.type === MessageItemType.IMAGE
+      ? "image"
+      : item.type === MessageItemType.VIDEO
+        ? "video"
+        : item.type === MessageItemType.VOICE
+          ? "audio"
+          : "file";
+  const load = async () => {
+    const signal = timeout(params.signal);
+    signal.throwIfAborted();
+    const hex = kind === "image" ? item.image_item?.aeskey : undefined;
+    if (hex && !/^[0-9a-f]{32}$/i.test(hex)) throw invalid("Invalid Weixin image key");
+    if (media.encrypt_type !== undefined && media.encrypt_type !== 1)
+      throw invalid("Unsupported Weixin media encoding");
+    if (hex !== undefined && typeof hex !== "string") throw invalid("Invalid Weixin image key");
+    const key = hex ? Buffer.from(hex, "hex") : parseAesKey(media.aes_key ?? "");
+    if (media.full_url !== undefined && typeof media.full_url !== "string" ||
+        media.encrypt_query_param !== undefined && typeof media.encrypt_query_param !== "string")
+      throw invalid("Invalid Weixin media endpoint");
+    const url = cdnUrl(
+      typeof media.full_url === "string" && media.full_url ||
+        buildCdnDownloadUrl(media.encrypt_query_param!, params.cdnBaseUrl),
+    );
+    const res = await (params.fetchFn ?? fetch)(url, {
+      signal,
+      // Do not follow any Location. Inspect 3xx as a permanent media rejection.
+      redirect: "manual",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+    });
+    const bytes = await readCapped(res, MAX_MEDIA + 16, signal);
+    if (!bytes.length || bytes.length % 16) throw invalid("Invalid Weixin media payload");
+    let plain: Buffer;
+    try {
+      plain = decryptAesEcb(bytes, key);
+    } catch {
+      throw invalid("Invalid Weixin media payload");
+    }
+    sized(plain.length);
+    const expected = kind === "file" ? item.file_item?.len : undefined;
+    if (expected !== undefined && String(plain.length) !== expected)
+      throw invalid("Weixin media length mismatch");
+    const declaredMd5 =
+      kind === "file"
+        ? item.file_item?.md5
+        : kind === "video"
+          ? item.video_item?.video_md5
+          : undefined;
+    if (
+      declaredMd5 &&
+      (typeof declaredMd5 !== "string" || !/^[a-f0-9]{32}$/i.test(declaredMd5) ||
+        crypto.createHash("md5").update(plain).digest("hex") !== declaredMd5.toLowerCase())
+    )
+      throw invalid("Weixin media checksum mismatch");
+    return plain;
+  };
+  const voiceEncoding = item.voice_item?.encode_type;
+  // Unknown codecs are opaque files; only the advertised SILK codec gets a SILK MIME type.
+  const voice = voiceEncoding === 6 ? {name: "voice.silk", mimeType: "audio/silk"} :
+    voiceEncoding === 7 ? {name: "voice.mp3", mimeType: "audio/mpeg"} :
+    voiceEncoding === 5 ? {name: "voice.amr", mimeType: "audio/amr"} :
+    {name: "voice.bin", mimeType: "application/octet-stream"};
+  return {
+    type: kind === "audio" && voice.mimeType === "application/octet-stream" ? "file" : kind,
+    name:
+      kind === "file"
+        ? safeFilename(item.file_item?.file_name)
+        : kind === "audio"
+          ? voice.name
+          : kind,
+    mimeType:
+      kind === "file" ? "application/octet-stream" : kind === "audio" ? voice.mimeType : kind + "/*",
     fetchData: async () => {
-      const fetchFn = params.fetchFn ?? fetch;
-      const res = await fetchFn(url);
-      if (!res.ok) {
-        throw new ValidationError("weixin", `CDN download failed with status ${res.status}`);
+      try {
+        return await (params.gate ? params.gate(load) : load());
+      } catch (error) {
+        if (params.signal?.aborted) throw new WeixinMediaError("cancelled", "connection-closed");
+        if (error instanceof WeixinMediaError) throw error;
+        if (error instanceof ValidationError) throw new WeixinMediaError("permanent", "invalid-media");
+        throw new WeixinMediaError("retryable", "download-failed");
       }
-      const buf = Buffer.from(await res.arrayBuffer());
-      return key ? decryptAesEcb(buf, key) : buf;
     },
   };
-
-  if (params.item.type === MessageItemType.IMAGE) {
-    return {
-      ...base,
-      type: "image",
-      size: params.item.image_item?.hd_size ?? params.item.image_item?.mid_size,
-      width: params.item.image_item?.thumb_width,
-      height: params.item.image_item?.thumb_height,
-      mimeType: "image/*",
-      name: "image",
-    };
-  }
-  if (params.item.type === MessageItemType.VIDEO) {
-    return {
-      ...base,
-      type: "video",
-      size: params.item.video_item?.video_size,
-      width: params.item.video_item?.thumb_width,
-      height: params.item.video_item?.thumb_height,
-      mimeType: "video/mp4",
-      name: "video.mp4",
-    };
-  }
-  if (params.item.type === MessageItemType.VOICE) {
-    return {
-      ...base,
-      type: "audio",
-      mimeType: "audio/wav",
-      name: "voice.wav",
-      size: undefined,
-      // Decrypt to SILK, then transcode to WAV via silk-wasm. If silk-wasm is
-      // unavailable (optional dep) or decoding fails, fall back to raw SILK.
-      fetchData: async () => {
-        const silk = await base.fetchData!();
-        const wav = await silkToWav(silk);
-        return wav ?? silk;
-      },
-    };
-  }
-  if (params.item.type === MessageItemType.FILE) {
-    const len = params.item.file_item?.len ? Number(params.item.file_item.len) : undefined;
-    return {
-      ...base,
-      type: "file",
-      name: params.item.file_item?.file_name ?? "file.bin",
-      size: Number.isFinite(len) ? len : undefined,
-      mimeType: "application/octet-stream",
-    };
-  }
-  return null;
-}
-
-function getMedia(item: MessageItem): CDNMedia | undefined {
-  return (
-    item.image_item?.media ??
-    item.video_item?.media ??
-    item.file_item?.media ??
-    item.voice_item?.media
-  );
-}
-
-function getAesKey(item: MessageItem, media: CDNMedia): Buffer | undefined {
-  const hex = item.image_item?.aeskey;
-  if (hex && /^[a-f0-9]{32}$/i.test(hex)) return Buffer.from(hex, "hex");
-  if (!media.aes_key) return undefined;
-  return parseAesKey(media.aes_key);
 }
