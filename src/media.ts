@@ -15,6 +15,14 @@ import type { WeixinProtocolClient } from "./protocol.js";
 export const MAX_MEDIA = 8 * 1024 * 1024;
 const CDN = new URL(DEFAULT_CDN_BASE_URL).origin;
 const invalid = (msg: string) => new ValidationError("weixin", msg);
+
+/** A sanitized classification for durable inbox implementations; no URL, key, or raw cause. */
+export class WeixinMediaError extends Error {
+  constructor(readonly outcome: "permanent" | "retryable" | "cancelled", readonly code: string) {
+    super(`Weixin attachment ${outcome}: ${code}`);
+    this.name = "WeixinMediaError";
+  }
+}
 function cdnUrl(raw: string): string {
   let u: URL;
   try {
@@ -34,8 +42,8 @@ function cdnUrl(raw: string): string {
     throw invalid("Untrusted Weixin media endpoint");
   return u.href;
 }
-export function safeFilename(input?: string): string {
-  const leaf = (input || "")
+export function safeFilename(input?: unknown): string {
+  const leaf = (typeof input === "string" ? input : "")
     .normalize("NFC")
     .split(/[\\/]/)
     .pop()!
@@ -57,6 +65,10 @@ async function readCapped(res: Response, max: number, signal: AbortSignal) {
   const cancel = () => {
     void res.body?.cancel().catch(() => {});
   };
+  if (res.status === 408 || res.status === 429 || res.status >= 500) {
+    cancel();
+    throw new WeixinMediaError("retryable", "cdn-unavailable");
+  }
   if (!res.ok || !res.body || Number(res.headers.get("content-length")) > max) {
     cancel();
     throw invalid("Weixin media response refused");
@@ -319,11 +331,13 @@ export function attachmentFromMessageItem(params: {
         ? item.file_item
         : item.type === MessageItemType.VIDEO
           ? item.video_item
-          : item.type === MessageItemType.VOICE && !item.voice_item?.text
+          : item.type === MessageItemType.VOICE && !(typeof item.voice_item?.text === "string" && item.voice_item.text.trim())
             ? item.voice_item
             : undefined;
   const media = meta?.media;
-  if (!media || !(media.full_url || media.encrypt_query_param)) return null;
+  if (!media || typeof media !== "object" ||
+    !(typeof media.full_url === "string" && media.full_url ||
+      typeof media.encrypt_query_param === "string" && media.encrypt_query_param)) return null;
   const kind =
     item.type === MessageItemType.IMAGE
       ? "image"
@@ -339,9 +353,14 @@ export function attachmentFromMessageItem(params: {
     if (hex && !/^[0-9a-f]{32}$/i.test(hex)) throw invalid("Invalid Weixin image key");
     if (media.encrypt_type !== undefined && media.encrypt_type !== 1)
       throw invalid("Unsupported Weixin media encoding");
+    if (hex !== undefined && typeof hex !== "string") throw invalid("Invalid Weixin image key");
     const key = hex ? Buffer.from(hex, "hex") : parseAesKey(media.aes_key ?? "");
+    if (media.full_url !== undefined && typeof media.full_url !== "string" ||
+        media.encrypt_query_param !== undefined && typeof media.encrypt_query_param !== "string")
+      throw invalid("Invalid Weixin media endpoint");
     const url = cdnUrl(
-      media.full_url || buildCdnDownloadUrl(media.encrypt_query_param!, params.cdnBaseUrl),
+      typeof media.full_url === "string" && media.full_url ||
+        buildCdnDownloadUrl(media.encrypt_query_param!, params.cdnBaseUrl),
     );
     const res = await (params.fetchFn ?? fetch)(url, {
       signal,
@@ -369,27 +388,36 @@ export function attachmentFromMessageItem(params: {
           : undefined;
     if (
       declaredMd5 &&
-      (!/^[a-f0-9]{32}$/i.test(declaredMd5) ||
+      (typeof declaredMd5 !== "string" || !/^[a-f0-9]{32}$/i.test(declaredMd5) ||
         crypto.createHash("md5").update(plain).digest("hex") !== declaredMd5.toLowerCase())
     )
       throw invalid("Weixin media checksum mismatch");
     return plain;
   };
+  const voiceEncoding = item.voice_item?.encode_type;
+  // Unknown codecs are opaque files; only the advertised SILK codec gets a SILK MIME type.
+  const voice = voiceEncoding === 6 ? {name: "voice.silk", mimeType: "audio/silk"} :
+    voiceEncoding === 7 ? {name: "voice.mp3", mimeType: "audio/mpeg"} :
+    voiceEncoding === 5 ? {name: "voice.amr", mimeType: "audio/amr"} :
+    {name: "voice.bin", mimeType: "application/octet-stream"};
   return {
-    type: kind,
+    type: kind === "audio" && voice.mimeType === "application/octet-stream" ? "file" : kind,
     name:
       kind === "file"
         ? safeFilename(item.file_item?.file_name)
         : kind === "audio"
-          ? "voice.silk"
+          ? voice.name
           : kind,
     mimeType:
-      kind === "file" ? "application/octet-stream" : kind === "audio" ? "audio/silk" : kind + "/*",
+      kind === "file" ? "application/octet-stream" : kind === "audio" ? voice.mimeType : kind + "/*",
     fetchData: async () => {
       try {
         return await (params.gate ? params.gate(load) : load());
-      } catch {
-        throw invalid("Weixin attachment unavailable or refused");
+      } catch (error) {
+        if (params.signal?.aborted) throw new WeixinMediaError("cancelled", "connection-closed");
+        if (error instanceof WeixinMediaError) throw error;
+        if (error instanceof ValidationError) throw new WeixinMediaError("permanent", "invalid-media");
+        throw new WeixinMediaError("retryable", "download-failed");
       }
     },
   };

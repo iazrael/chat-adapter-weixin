@@ -20,3 +20,4 @@ export { WeixinSendError } from "./reliability.js";
 export type { WeixinDurableInbound, WeixinConnectionState } from "./reliability.js";
 export { WeixinProtocolError, ILINK_PROTOCOL_VERSION } from "./protocol.js";
 export { WeixinLoginError } from "./login.js";
+export { WeixinMediaError } from "./media.js";

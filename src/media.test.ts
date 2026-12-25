@@ -85,6 +85,7 @@ describe("voice message handling", () => {
       item: {
         type: MessageItemType.VOICE,
         voice_item: {
+          encode_type: 6,
           media: { encrypt_query_param: "voice-param", aes_key: aesKey },
         },
       },

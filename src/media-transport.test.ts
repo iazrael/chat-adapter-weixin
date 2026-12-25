@@ -13,6 +13,8 @@ import {
   type SendMessageReq,
 } from "./types.js";
 import type { WeixinProtocolClient } from "./protocol.js";
+import { WeixinMediaError } from "./media.js";
+import type { WeixinDurableInbound } from "./reliability.js";
 const key = Buffer.alloc(16, 1),
   token = "secret-media-capability",
   plain = Buffer.from("some fixture bytes");
@@ -44,6 +46,7 @@ async function fixture(args: {
   fetchFn: WeixinFetch;
   send?: (body: SendMessageReq) => Promise<any>;
   uploadUrl?: string;
+  durableInbound?: WeixinDurableInbound;
 }) {
   const valid = envelope(1, args.items ?? [item]);
   const p = {
@@ -62,6 +65,7 @@ async function fixture(args: {
     token: "private",
     ownerId: "peer",
     mediaEnabled: true,
+    durableInbound: args.durableInbound,
     polling: { enabled: false },
     protocolClient: p as unknown as WeixinProtocolClient,
     fetchFn: args.fetchFn,
@@ -290,4 +294,90 @@ describe("Weixin v3 opt-in media", () => {
       await expect(a!.fetchData!()).rejects.toThrow();
     }
   });
+});
+
+it("malformed runtime media fields cannot poison a mixed batch or mislabel codecs", async () => {
+  const { chat, adapter, p } = await fixture({fetchFn: async () => mockResponse()});
+  const malformed = JSON.parse(JSON.stringify({
+    ...item,
+    file_item: {...item.file_item, file_name: 42},
+  })) as MessageItem;
+  const voice = (encode_type?: number): MessageItem => ({
+    type: T.VOICE,
+    voice_item: {encode_type, media: item.file_item!.media},
+  });
+  p.getUpdates.mockResolvedValue({
+    ret: 0, get_updates_buf: "after",
+    msgs: [
+      envelope(1, [malformed]),
+      envelope(2, [voice(1), voice(6), voice(7), voice(5), voice()]),
+      envelope(3, [{type:T.TEXT, text_item:{text:"next"}}]),
+    ],
+  });
+  const seen: string[][] = [];
+  chat.onDirectMessage(async (_thread, msg) => {
+    seen.push([msg.text, ...msg.attachments.map(a => a.name + ":" + a.mimeType)]);
+  });
+  try {
+    await adapter.pollOnce();
+    await adapter.pollOnce();
+    expect(seen).toEqual([
+      ["", "attachment.bin:application/octet-stream"],
+      ["", "voice.bin:application/octet-stream", "voice.silk:audio/silk",
+        "voice.mp3:audio/mpeg", "voice.amr:audio/amr", "voice.bin:application/octet-stream"],
+      ["next"],
+    ]);
+  } finally { await chat.shutdown(); }
+});
+
+it("classifies invalid media as permanent and CDN outages as retryable", async () => {
+  const invalid = attachmentFromMessageItem({
+    cdnBaseUrl: CDN, item: {...item, file_item: {...item.file_item, media: {
+      full_url: "https://example.invalid/file", aes_key: key.toString("base64"),
+    }}},
+    fetchFn: async () => { throw Error("must not fetch"); },
+  });
+  await expect(invalid!.fetchData!()).rejects.toMatchObject({outcome:"permanent"});
+  const unavailable = attachmentFromMessageItem({
+    cdnBaseUrl: CDN, item, fetchFn: async () => new Response(null, {status:503}),
+  });
+  await expect(unavailable!.fetchData!()).rejects.toMatchObject({outcome:"retryable"});
+});
+
+it("durable inbox can quarantine permanent rejection while retrying temporary CDN failure", async () => {
+  const received: string[] = [];
+  let transient = true;
+  const {chat, adapter, p} = await fixture({
+    fetchFn: async () => transient ? new Response(null, {status:503}) : mockResponse(),
+    durableInbound: async ({message}) => {
+      try {
+        for (const a of message.attachments) await a.fetchData!();
+      } catch (error) {
+        if (!(error instanceof WeixinMediaError) || error.outcome !== "permanent") throw error;
+        received.push("permanent");
+        return;
+      }
+      received.push(message.text || "attachment");
+    },
+  });
+  p.getUpdates.mockResolvedValue({
+    ret:0, get_updates_buf:"next",
+    msgs: [
+      envelope(1, [{...item, file_item:{...item.file_item, media:{
+        full_url:"https://example.invalid/", aes_key:key.toString("base64"),
+      }}}]),
+      envelope(2, [item]),
+      envelope(3, [{type:T.TEXT,text_item:{text:"after"}}]),
+    ],
+  });
+  try {
+    await expect(adapter.pollOnce()).rejects.toMatchObject({outcome:"retryable"});
+    expect(received).toEqual(["permanent"]);
+    transient = false;
+    await adapter.pollOnce();
+    expect(received).toEqual(["permanent","attachment","after"]);
+    expect(p.getUpdates.mock.calls).toEqual(expect.arrayContaining([
+      [expect.objectContaining({getUpdatesBuf:""})],
+    ]));
+  } finally {await chat.shutdown();}
 });

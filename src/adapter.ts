@@ -24,6 +24,7 @@ import {
   safeFilename,
   uploadedToMessageItem,
   uploadBufferToWeixin,
+  WeixinMediaError,
 } from "./media.js";
 import { resolveConfig } from "./config.js";
 import { WeixinFormatConverter } from "./format-converter.js";
@@ -752,24 +753,34 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       // Descriptors are closures tied to this authorized message and connection. No key/token in raw or fetchMetadata.
       for (const item of raw.item_list) {
         if (!item) continue;
-        const attachment = attachmentFromMessageItem({
-          item,
-          cdnBaseUrl: this.config.cdnBaseUrl,
-          fetchFn: this.fetchFn,
-          signal: this.abortController!.signal,
-          gate: async (run) => {
-            if (this.loadingAttachment)
-              throw new ValidationError("weixin", "Another attachment download is active");
-            this.loadingAttachment = true;
-            try {
-              await this.assertSessionActive();
-              return await run();
-            } finally {
-              this.loadingAttachment = false;
-            }
-          },
-        });
-        if (attachment) parsed.attachments.push(attachment);
+        // Untrusted descriptors are isolated per item. Never swallow errors from the
+        // durable receipt or handler below: those have separate replay semantics.
+        try {
+          const attachment = attachmentFromMessageItem({
+            item,
+            cdnBaseUrl: this.config.cdnBaseUrl,
+            fetchFn: this.fetchFn,
+            signal: this.abortController!.signal,
+            gate: async (run) => {
+              if (this.loadingAttachment)
+                throw new WeixinMediaError("retryable", "download-busy");
+              this.loadingAttachment = true;
+              try {
+                try {
+                  await this.assertSessionActive();
+                } catch {
+                  throw new WeixinMediaError("retryable", "session-unavailable");
+                }
+                return await run();
+              } finally {
+                this.loadingAttachment = false;
+              }
+            },
+          });
+          if (attachment) parsed.attachments.push(attachment);
+        } catch {
+          this.logger.warn("Skipped malformed Weixin attachment descriptor");
+        }
       }
     }
     if (!parsed.text.trim() && !parsed.attachments.length) return;
