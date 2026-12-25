@@ -150,7 +150,7 @@ describe("Weixin v3 opt-in media", () => {
       expect(seen).toBe(1);
       expect(fetchFn).toHaveBeenCalledTimes(1);
       expect(fetchFn.mock.calls[0][1]).toMatchObject({
-        redirect: "error",
+        redirect: "manual",
         credentials: "omit",
       });
       expect(fetchFn.mock.calls[0][1]?.headers).toBeUndefined();
@@ -380,4 +380,25 @@ it("durable inbox can quarantine permanent rejection while retrying temporary CD
       [expect.objectContaining({getUpdatesBuf:""})],
     ]));
   } finally {await chat.shutdown();}
+});
+
+it("GET redirect is permanently refused without following Location", async () => {
+  const requested: string[] = [];
+  // Native Fetch handles a real 302 from a synthetic loopback HTTP endpoint.
+  const { createServer } = await import("node:http");
+  const server = createServer((req,res) => {
+    requested.push(req.url!);
+    res.writeHead(302, { Location:"/must-not-follow" }).end();
+  });
+  await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+  try {
+    const {port} = server.address() as {port:number};
+    const a = attachmentFromMessageItem({
+      cdnBaseUrl:CDN, item,
+      // Only the loopback test transport is substituted, not redirect handling.
+      fetchFn:async (_url,init)=>fetch(`http://127.0.0.1:${port}/redirect`,init),
+    });
+    await expect(a!.fetchData!()).rejects.toMatchObject({outcome:"permanent"});
+    expect(requested).toEqual(["/redirect"]);
+  } finally { await new Promise<void>(resolve=>server.close(()=>resolve())); }
 });

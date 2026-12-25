@@ -364,7 +364,8 @@ export function attachmentFromMessageItem(params: {
     );
     const res = await (params.fetchFn ?? fetch)(url, {
       signal,
-      redirect: "error",
+      // Do not follow any Location. Inspect 3xx as a permanent media rejection.
+      redirect: "manual",
       credentials: "omit",
       referrerPolicy: "no-referrer",
     });
