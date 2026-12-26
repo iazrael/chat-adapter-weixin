@@ -386,14 +386,15 @@ export class WeixinBatchInbox {
     if (
       typeof input.text !== "string" ||
       input.text.length > maxText ||
-      input.attachments.length > maxItems ||
       (input.parts?.length ?? 0) > 100 ||
       (input.references?.length ?? 0) > 100
     ) {
       event.text = "";
       event.issue = "event-limit";
     } else {
-      for (const [index, original] of input.attachments.entries()) {
+      const failureCount = input.attachmentFailures?.length ?? 0;
+      if (input.attachments.length + failureCount > maxItems) event.issue = "attachment-count-limit";
+      for (const [index, original] of input.attachments.slice(0, maxItems).entries()) {
         if ((await this.scope(threadId)) !== scope)
           throw new Error("Weixin binding changed during receive");
         let a = original;
@@ -412,11 +413,20 @@ export class WeixinBatchInbox {
           meta.type = cleanKind(a.type);
           meta.mimeType = cleanMime(a.mimeType);
           const raw = a.data ?? (await a.fetchData?.());
-          const len = raw instanceof Blob ? raw.size : raw instanceof Uint8Array ? raw.byteLength : 0;
-          if (!len || len > MAX_MEDIA || bytes + len > maxEventBytes)
+          const len =
+            raw instanceof Blob
+              ? raw.size
+              : raw instanceof Uint8Array || raw instanceof ArrayBuffer
+                ? raw.byteLength
+                : 0;
+          if (!len || len > MAX_MEDIA || bytes + len > maxEventBytes - 4 * maxText * 4)
             throw new WeixinMediaError("permanent", "attachment-limit");
           const data =
-            raw instanceof Blob ? Buffer.from(await raw.arrayBuffer()) : Buffer.from(raw as Uint8Array);
+            raw instanceof Blob
+              ? Buffer.from(await raw.arrayBuffer())
+              : raw instanceof ArrayBuffer
+                ? Buffer.from(new Uint8Array(raw))
+                : Buffer.from(raw as Uint8Array);
           if (data.length !== len) throw new WeixinMediaError("permanent", "attachment-limit");
           if ((await this.scope(threadId)) !== scope)
             throw new Error("Weixin binding changed during receive");
@@ -432,7 +442,10 @@ export class WeixinBatchInbox {
         event.attachments.push(meta);
       }
       // Descriptors rejected before ingest are explicitly recorded, not silently dropped.
-      for (const failure of (input.attachmentFailures ?? []).slice(0, maxItems)) {
+      for (const failure of (input.attachmentFailures ?? []).slice(
+        0,
+        maxItems - event.attachments.length,
+      )) {
         event.attachments.push({
           index: Number.isSafeInteger(failure.index) ? failure.index : 0,
           type: "file",
@@ -459,7 +472,7 @@ export class WeixinBatchInbox {
           (p) =>
             Number.isSafeInteger(p.index) &&
             p.index >= 0 &&
-            p.index < (p.type === "attachment" ? input.attachments.length : 100),
+            p.index < (p.type === "attachment" ? Math.min(maxItems, input.attachments.length) : 100),
         )
         .map((p) =>
           p.type === "text"
@@ -467,7 +480,9 @@ export class WeixinBatchInbox {
             : { type: "attachment", index: p.index },
         ) ?? [
         ...(event.text ? [{ type: "text" as const, index: 0, text: event.text }] : []),
-        ...input.attachments.map((_, index) => ({ type: "attachment" as const, index })),
+        ...input.attachments
+          .slice(0, maxItems)
+          .map((_, index) => ({ type: "attachment" as const, index })),
       ];
       // Untrusted content metadata/parts cannot multiply the aggregate payload.
       const metadata = JSON.stringify(event);
