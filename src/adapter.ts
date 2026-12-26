@@ -1,3 +1,7 @@
+import { freezePlan, freezeOrderedParts, hash, WeixinOrderedError, type OrderedReceipt, type OrderedInputPart } from "./ordered.js";
+import {prepareVoiceAttachment} from "./silk.js";
+import {references} from "./references.js";
+import {isMediaItem} from "./message-utils.js";
 import crypto from "node:crypto";
 import { extractFiles, extractPostableAttachments, ValidationError } from "@chat-adapter/shared";
 import type {
@@ -73,6 +77,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
   private readonly fetchFn: WeixinFetch;
   private loadingAttachment = false;
   private mediaSendPending = false;
+  private orderedPending = 0;
   private readonly converter = new WeixinFormatConverter();
   private readonly protocol: WeixinProtocolClient;
 
@@ -122,6 +127,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         chat.getState(),
         this.config.accountId,
         crypto.createHash("sha256").update(this.config.token).digest("hex"),
+        hash(JSON.stringify([this.config.token,this.config.ownerId??null,this.config.baseUrl,this.config.cdnBaseUrl,this.config.orderedSending?.bindingVersion??null])),
       );
       this.lease = await this.state.acquirePollLock();
       if (!this.lease)
@@ -130,6 +136,13 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       this.localPauseUntil = 0;
       this.chat = chat;
       this.abortController = new AbortController();
+      if (this.config.messageBatching) {
+        await this.config.messageBatching.start({
+          credentialScope: hash(JSON.stringify([this.config.token,this.config.ownerId??null,this.config.baseUrl,this.config.cdnBaseUrl,this.config.orderedSending?.bindingVersion??null])),
+          allowsThread:threadId=>{try{this.assertThread(threadId);return true;}catch{return false;}},
+          signal: this.abortController.signal, assertActive: () => this.assertSessionActive(),
+        });
+      }
       this.leaseTimer = setInterval(() => {
         if (!this.leaseRenewal)
           this.leaseRenewal = this.renewLease()
@@ -146,8 +159,9 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         });
       }
     } catch (error) {
-      activeAccounts.delete(this.config.accountId);
-      this.state = null;
+      this.abortController?.abort();
+      try { if (this.state && this.lease) await this.state.releasePollLock(this.lease); }
+      finally { this.chat = null; this.lease = null; this.abortController=null; activeAccounts.delete(this.config.accountId); this.state = null; }
       throw error;
     }
   }
@@ -184,6 +198,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     try {
       await this.pollPromise?.catch(() => undefined);
       await this.inFlightPoll?.catch(() => undefined);
+      await this.config.messageBatching?.stop();
       await this.sendQueue.catch(() => undefined);
       clearInterval(this.leaseTimer);
       await this.leaseRenewal;
@@ -266,7 +281,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       accountId: this.config.accountId,
       userId,
     });
-    const text = bodyFromItemList(raw.item_list);
+    const text = bodyFromItemList(this.config.structuredReferences ? raw.item_list?.map(i=>({...i,ref_msg:undefined})) : raw.item_list);
     const isMe = Boolean(enriched.__isMe);
     const isBot = isMe || isBotMessage(raw);
     const authorUserId = isBot ? raw.from_user_id || this.config.accountId : userId;
@@ -277,6 +292,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       text,
       formatted: this.converter.toAst(text),
       raw: {
+        ...(this.config.structuredReferences && { references: references(raw.item_list??[]) }),
         message_id: raw.message_id,
         client_id: raw.client_id,
         seq: raw.seq,
@@ -310,6 +326,11 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     threadId: string,
     message: AdapterPostableMessage,
   ): Promise<RawMessage<WeixinMessage>> {
+    if (this.config.orderedSending) {
+      const r = await this.postOrdered(threadId, message, {sendId:createClientId()});
+      const last = r.parts[r.parts.length-1];
+      return {id:last.messageId ?? last.clientId,threadId,raw:{client_id:last.clientId,message_id:last.messageId,message_type:MessageType.BOT}};
+    }
     const files = extractFiles(message);
     const attachments = extractPostableAttachments(message);
     if (files.length || attachments.length) {
@@ -320,6 +341,88 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       return this.postMedia(threadId, files[0] ?? attachments[0]);
     }
     return this.postText(threadId, this.converter.renderPostable(message));
+  }
+
+  private orderedId(threadId:string,sendId:string,index:number) {
+    return "wxo-"+hash(JSON.stringify([this.config.accountId,threadId,sendId,index]));
+  }
+
+  async getOrderedReceipt(threadId:string,sendId:string):Promise<OrderedReceipt | null> {
+    this.assertInitialized();
+    const peer=this.assertThread(threadId);
+    if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Invalid send ID");
+    const scope=await this.outboundScope(peer);
+    await this.assertSessionActive();
+    return this.readOrderedReceipt(this.state!.withBindingScope(scope),threadId,peer,sendId,scope);
+  }
+
+  private async readOrderedReceipt(state:WeixinRuntimeState,threadId:string,peer:string,sendId:string,binding?:string):Promise<OrderedReceipt|null>{
+    const kinds=await state.planKinds(peer,sendId);
+    if (!kinds) return null;
+    const parts=await Promise.all(kinds.map(async(kind,index)=>{
+      const clientId=this.orderedId(threadId,sendId,index);
+      const receipt=await state.partReceipt(clientId);
+      return {index,clientId,kind,status:receipt?.status ?? "not-attempted" as const,messageId:receipt?.messageId};
+    }));
+    await this.assertBinding(peer,binding);
+    return {sendId,threadId,parts};
+  }
+
+  /** The host supplies its durable outbox ID. A whole plan is executed in one send-queue slot. */
+  async postOrdered(threadId:string,message:AdapterPostableMessage|readonly OrderedInputPart[],{sendId}:{sendId:string}):Promise<OrderedReceipt> {
+    this.assertInitialized();
+    const peer=this.assertThread(threadId);
+    if (!this.config.orderedSending || !/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Ordered sending disabled or invalid send ID");
+    // Bound copied media and waiting work: at most one prepared plan per adapter.
+    if (this.orderedPending>=8) throw new ValidationError("weixin","Ordered send queue is full");
+    this.orderedPending++;
+    const captured=this.captureBinding(peer);
+    const run=this.sendQueue.then(async()=>{
+      this.assertInitialized();
+      await this.assertSessionActive();
+      const binding=await captured;
+      await this.assertBinding(peer,binding);
+      const state=this.state!.withBindingScope(binding);
+      const context=await this.replyContext(peer);
+      if(!context) throw new ValidationError("weixin","No valid conversation context");
+      const parts=await (Array.isArray(message)
+        ?freezeOrderedParts(message,this.config.orderedSending!,!!this.config.mediaEnabled,this.abortController!.signal)
+        :(()=>{
+          const sdkMessage=message as AdapterPostableMessage;
+          const text=this.converter.renderPostable(sdkMessage);
+          const source=typeof sdkMessage==="object"&&"markdown" in sdkMessage?sdkMessage.markdown:text;
+          return freezePlan(text,source,[...extractFiles(sdkMessage),...extractPostableAttachments(sdkMessage)],this.config.orderedSending!,!!this.config.mediaEnabled,this.abortController!.signal);
+        })());
+      await this.assertSessionActive();
+      await state.openPlan(peer,sendId,hash(JSON.stringify(["ordered-v1",this.config.orderedSending?.longTextFileThreshold??null,!!this.config.orderedSending?.imagePreprocessor,parts.map(p=>[p.kind,p.digest])])),parts.map(p=>p.kind));
+      for(const [index,p] of parts.entries()) {
+        const clientId=this.orderedId(threadId,sendId,index);
+        const prior=await state.partReceipt(clientId);
+        if(prior?.status==="accepted") continue;
+        if(prior) throw new WeixinOrderedError((await this.readOrderedReceipt(state,threadId,peer,sendId,binding))!);
+        try {
+          await this.assertSessionActive();
+          if(binding && await this.outboundScope(peer)!==binding)throw new Error("Weixin binding changed");
+          let item:MessageItem;
+          if (p.kind==="text") item={type:MessageItemType.TEXT,text_item:{text:p.text}};
+          else {
+            const upload=await uploadBufferToWeixin({beforeNetwork:()=>this.assertBinding(peer,binding),protocol:this.protocol,fetchFn:this.fetchFn,cdnBaseUrl:this.config.cdnBaseUrl,toUserId:peer,buffer:p.bytes,mediaType:p.mediaType,signal:this.abortController!.signal});
+            item=uploadedToMessageItem({uploaded:upload,kind:p.kind,fileName:p.name});
+          }
+          await this.assertSessionActive();
+          if(!await state.claimPart(clientId)) throw new Error("Ordered part already claimed");
+          const raw=await this.sendItems(peer,[item],context,clientId,sendId,index,p.digest,binding);
+          await state.finishPart(clientId,"accepted",raw.message_id==null?undefined:String(raw.message_id));
+        } catch(error) {
+          if(error instanceof WeixinSendError && error.outcome==="rejected") await state.finishPart(clientId,"rejected");
+          if (error instanceof WeixinProtocolError && (error.errcode===-14 || error.ret===-14)) await this.pauseSession();
+          throw new WeixinOrderedError((await this.readOrderedReceipt(state,threadId,peer,sendId,binding))!);
+        }
+      }
+      return (await this.readOrderedReceipt(state,threadId,peer,sendId,binding))!;
+    }).finally(()=>{this.orderedPending--;});
+    this.sendQueue=run.catch(()=>undefined);
+    return run;
   }
 
   /** One binary message, no implicit caption sends. Reuse sendId only for the same file/conversation. */
@@ -336,11 +439,14 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       throw new ValidationError("weixin", "Invalid send ID");
     if (this.mediaSendPending) throw new ValidationError("weixin", "Another media send is pending");
     this.mediaSendPending = true;
+    const captured=this.captureBinding(userId);
     const run = this.sendQueue
       .then(async () => {
         this.assertInitialized();
         await this.assertSessionActive();
-        const ctx = await this.state!.getContextToken(userId);
+        const binding=await captured;
+        await this.assertBinding(userId,binding);
+        const ctx = await this.replyContext(userId);
         if (!ctx) throw new ValidationError("weixin", "No valid conversation context");
         const buffer =
           "filename" in file ? await fileUploadToBuffer(file) : await attachmentToBuffer(file);
@@ -360,7 +466,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
             .createHash("sha256")
             .update(JSON.stringify([this.config.accountId, userId, sendId, 0]))
             .digest("hex");
-        if (!(await this.state!.validateSendId(userId, sendId, digest)))
+        if (!(await this.state!.withBindingScope(binding).validateSendId(userId, sendId, digest)))
           throw new ValidationError("weixin", "Send ID reused with different content");
         const prior = await this.state!.sentStatus(clientId);
         const result = (id?: string): RawMessage<WeixinMessage> => ({
@@ -386,6 +492,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         let uploaded;
         try {
           uploaded = await uploadBufferToWeixin({
+            beforeNetwork:()=>this.assertBinding(userId,binding),
             protocol: this.protocol,
             fetchFn: this.fetchFn,
             cdnBaseUrl: this.config.cdnBaseUrl,
@@ -409,7 +516,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
           clientId,
           sendId,
           0,
-          digest,
+          digest,binding,
         );
         return result(raw.message_id != null ? String(raw.message_id) : undefined);
       })
@@ -434,17 +541,20 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     const sendId = options.sendId ?? createClientId();
     if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId))
       throw new ValidationError("weixin", "Invalid send ID");
+    const captured=this.captureBinding(userId);
     const run = this.sendQueue.then(async () => {
       this.assertInitialized();
       await this.assertSessionActive();
-      const contextToken = await this.state!.getContextToken(userId);
+      const binding=await captured;
+      await this.assertBinding(userId,binding);
+      const contextToken = await this.replyContext(userId);
       if (!contextToken)
         throw new ValidationError(
           "weixin",
           "No valid conversation context; wait for an inbound message",
         );
       if (
-        !(await this.state!.validateSendId(
+        !(await this.state!.withBindingScope(binding).validateSendId(
           userId,
           sendId,
           crypto.createHash("sha256").update(text).digest("hex"),
@@ -464,7 +574,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
           contextToken,
           clientId,
           sendId,
-          i,
+          i,undefined,binding,
         );
       }
       return {
@@ -551,25 +661,31 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
   private async enqueueTyping(threadId: string, status: number): Promise<void> {
     this.assertInitialized();
     const userId = this.assertThread(threadId);
+    const captured=this.captureBinding(userId);
     const run = this.sendQueue.then(async () => {
       await this.assertSessionActive();
-      const contextToken = await this.state!.getContextToken(userId);
+      const binding=await captured;await this.assertBinding(userId,binding);
+      const contextToken = await this.replyContext(userId);
       if (!contextToken) throw new ValidationError("weixin", "No valid conversation context");
-      await this.sendTyping(userId, contextToken, status);
+      await this.sendTyping(userId, contextToken, status,binding);
     });
     this.sendQueue = run.catch(() => undefined);
     await run;
   }
 
-  private async sendTyping(userId: string, contextToken: string, status: number): Promise<void> {
+  private async sendTyping(userId: string, contextToken: string, status: number,binding?:string): Promise<void> {
     const signal = this.abortController!.signal;
     try {
+      await this.assertBinding(userId,binding);
       const config = await this.protocol.getConfig(
         { ilinkUserId: userId, contextToken },
         { signal },
       );
       if (!config.typing_ticket) return;
       await this.assertSessionActive();
+      if(this.config.messageBatching && await this.replyContext(userId)!==contextToken)
+        throw new ValidationError("weixin","Weixin typing authorization changed");
+      await this.assertBinding(userId,binding);
       await this.protocol.sendTyping(
         { ilink_user_id: userId, typing_ticket: config.typing_ticket, status },
         { signal },
@@ -678,10 +794,27 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     if (Number.isSafeInteger(resp.longpolling_timeout_ms) && resp.longpolling_timeout_ms! >= 1000) {
       this.nextPollTimeoutMs = Math.min(resp.longpolling_timeout_ms!, 120000);
     }
-    for (const raw of resp.msgs ?? []) {
-      signal.throwIfAborted();
-      await this.processInbound(raw);
+    const incoming=resp.msgs??[];
+    const batching=this.config.messageBatching;
+    // The page is already here; serial CDN loads must not distort the arrival
+    // of later messages. Reservations are bounded, scope/identity-only hints,
+    // never ACKs or permission to download. Release them on every error path.
+    const page: WeixinMessage[] = [];
+    for(let offset=0;offset<incoming.length;offset+=128){
+      const slice=incoming.slice(offset,offset+128);
+      const echo=await Promise.all(slice.map(raw=>raw?.client_id?this.state!.isSentClientId(raw.client_id):false));
+      page.push(...slice.filter((_,i)=>!echo[i]));
     }
+    const release=batching?.observe(page.flatMap(raw=>{
+      if(!this.validInbound(raw)||!stableMessageId(raw)||!Array.isArray(raw.item_list))return [];
+      if(!this.config.mediaEnabled && !raw.item_list.some(i=>i?.type===MessageItemType.TEXT))return [];
+      const threadId=this.encodeThreadId({accountId:this.config.accountId,userId:raw.from_user_id!});
+      return [{threadId,eventId:this.eventId(raw,raw.from_user_id!),text:raw.item_list.length>100?"":this.inboundText(raw.item_list)}];
+    }));
+    try {
+      await release?.ready;
+      for(const raw of page){signal.throwIfAborted();await this.processInbound(raw);}
+    } finally {release?.();}
     await this.renewLease();
     signal.throwIfAborted();
     if (typeof resp.get_updates_buf === "string")
@@ -696,21 +829,19 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       .digest("hex")}`;
   }
 
+  private validInbound(raw:WeixinMessage):boolean{
+    return !!raw && !raw.group_id && !raw.delete_time_ms && raw.message_type===MessageType.USER &&
+      (raw.message_state===undefined || raw.message_state===MessageState.FINISH) &&
+      validUser(raw.from_user_id) && raw.from_user_id!==this.config.accountId &&
+      (!raw.to_user_id || raw.to_user_id===this.config.accountId) &&
+      (!this.config.ownerId || raw.from_user_id===this.config.ownerId);
+  }
+  private inboundText(items:MessageItem[]):string{
+    return bodyFromItemList((this.config.structuredReferences ? items.map(i=>({...i,ref_msg:undefined})) : items).filter(
+      i=>i?.type===MessageItemType.TEXT || (this.config.mediaEnabled && i?.type===MessageItemType.VOICE)));
+  }
   private async processInbound(raw: WeixinMessage): Promise<void> {
-    if (!this.chat || !this.state) return;
-    if (
-      !raw ||
-      raw.group_id ||
-      raw.delete_time_ms ||
-      raw.message_type !== MessageType.USER ||
-      (raw.message_state !== undefined && raw.message_state !== MessageState.FINISH) ||
-      !validUser(raw.from_user_id) ||
-      raw.from_user_id === this.config.accountId ||
-      (raw.to_user_id && raw.to_user_id !== this.config.accountId) ||
-      (this.config.ownerId && raw.from_user_id !== this.config.ownerId) ||
-      (await this.state.isSentClientId(raw.client_id))
-    )
-      return;
+    if (!this.chat || !this.state || !this.validInbound(raw)) return;
     const userId = raw.from_user_id!;
     // Filter account, sender and conversation before constructing any attachment capability.
     if (
@@ -726,14 +857,15 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       return;
     }
     const eventId = this.eventId(raw, userId);
-    if (await this.state.received(eventId)) return;
-    const text = bodyFromItemList(
-      raw.item_list.filter(
-        (item) =>
-          item?.type === MessageItemType.TEXT ||
-          (this.config.mediaEnabled && item?.type === MessageItemType.VOICE),
-      ),
-    );
+    const batching=this.config.messageBatching;
+    if (!batching && await this.state.received(eventId)) return;
+    // Limit untrusted descriptors before expanding them or fetching any media.
+    if (batching && raw.item_list.length>100) {
+      await batching.ingest({threadId:encodeThreadId({accountId:this.config.accountId,userId}),eventId,sourceId:stableId,
+        text:"",attachments:[],attachmentFailures:[{index:0,code:"item-count-limit"}]});
+      return;
+    }
+    const text=this.inboundText(raw.item_list);
     const enriched = this.state.enrichMessage(
       {
         message_id: raw.message_id,
@@ -749,47 +881,66 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       false,
     );
     const parsed = this.parseMessage(enriched);
-    if (this.config.mediaEnabled) {
-      // Descriptors are closures tied to this authorized message and connection. No key/token in raw or fetchMetadata.
-      for (const item of raw.item_list) {
-        if (!item) continue;
-        // Untrusted descriptors are isolated per item. Never swallow errors from the
-        // durable receipt or handler below: those have separate replay semantics.
+    if (this.config.structuredReferences) parsed.raw.references=references(raw.item_list);
+    const parts:({type:"text";index:number;text:string}|{type:"attachment";index:number})[]=[];
+    const signal=this.abortController!.signal;
+    const guard=()=>this.assertSessionActive();
+    for(const [idx,item] of raw.item_list.entries()) {
+      if (!item) continue;
+      const body=bodyFromItemList([this.config.structuredReferences?{...item,ref_msg:undefined}:item]);
+      if (body && (item.type===MessageItemType.TEXT || this.config.mediaEnabled)) parts.push({type:"text",index:idx,text:body});
+      if (!this.config.mediaEnabled) continue;
+      const ref=parsed.raw.references?.find(r=>r.itemIndex===idx);
+      const descriptors=[{item,quoted:false},...(ref?.media && item.ref_msg?.message_item?[{item:item.ref_msg.message_item,quoted:true}]:[])];
+      for(const descriptor of descriptors) {
+        if(!isMediaItem(descriptor.item))continue;
+        let attachment: Attachment|null;
         try {
-          const attachment = attachmentFromMessageItem({
-            item,
-            cdnBaseUrl: this.config.cdnBaseUrl,
-            fetchFn: this.fetchFn,
-            signal: this.abortController!.signal,
-            gate: async (run) => {
-              if (this.loadingAttachment)
-                throw new WeixinMediaError("retryable", "download-busy");
-              this.loadingAttachment = true;
+          attachment=attachmentFromMessageItem({
+            item:descriptor.item,cdnBaseUrl:this.config.cdnBaseUrl,fetchFn:this.fetchFn,signal,
+            gate:async(run)=>{
+              if(this.loadingAttachment) throw new WeixinMediaError("retryable","download-busy");
+              this.loadingAttachment=true;
               try {
-                try {
-                  await this.assertSessionActive();
-                } catch {
-                  throw new WeixinMediaError("retryable", "session-unavailable");
-                }
+                try { await guard(); } catch {throw new WeixinMediaError("retryable","session-unavailable");}
                 return await run();
-              } finally {
-                this.loadingAttachment = false;
-              }
-            },
+              } finally {this.loadingAttachment=false;}
+            }
           });
-          if (attachment) parsed.attachments.push(attachment);
-        } catch {
-          this.logger.warn("Skipped malformed Weixin attachment descriptor");
+        } catch {attachment=null;}
+        if(!attachment) {
+          if(!batching || descriptor.item.voice_item?.text)continue;
+          // Keep a failed slot at the same ordinal as its incoming descriptor;
+          // interleaved text, quote metadata and subsequent media keep their indices.
+          attachment={type:descriptor.item.type===MessageItemType.IMAGE?"image":descriptor.item.type===MessageItemType.VIDEO?"video":descriptor.item.type===MessageItemType.VOICE?"audio":"file",
+            name:"unavailable",fetchData:async()=>{throw new WeixinMediaError("permanent","invalid-attachment");}};
+
         }
+        if(!batching && this.config.voiceFormat==="wav" && attachment.mimeType==="audio/silk") {
+          // A permanently invalid CDN descriptor must not poison the poll cursor.
+          try {attachment=await prepareVoiceAttachment(attachment,signal,guard);}
+          catch(error){if(error instanceof WeixinMediaError && error.outcome==="permanent")continue;throw error;}
+        }
+        const index=parsed.attachments.push(attachment)-1;
+        if(descriptor.quoted && ref?.media)ref.media.attachmentIndex=index;
+        else parts.push({type:"attachment",index});
       }
     }
-    if (!parsed.text.trim() && !parsed.attachments.length) return;
-    if (typeof raw.context_token === "string" && raw.context_token)
-      await this.state.setContextToken(userId, raw.context_token);
+    if (!batching && !parsed.text.trim() && !parsed.attachments.length) return;
     const threadId = encodeThreadId({
       accountId: this.config.accountId,
       userId,
     });
+    if(batching){
+      await batching.ingest({threadId,eventId,sourceId:stableId,text:parsed.text,attachments:parsed.attachments,
+        prepareAttachment:this.config.voiceFormat==="wav"?(a:Attachment)=>prepareVoiceAttachment(a,signal,guard):undefined,
+        prepareContext:typeof raw.context_token==="string" && raw.context_token ?
+          (scope:string)=>this.state!.setContextToken(userId,raw.context_token!,scope):undefined,
+        references:parsed.raw.references,parts});
+      return;
+    }
+    if (typeof raw.context_token === "string" && raw.context_token)
+      await this.state.setContextToken(userId, raw.context_token);
     if (this.config.durableInbound) {
       await this.config.durableInbound({
         accountId: this.config.accountId,
@@ -823,6 +974,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     sendId: string,
     index: number,
     contentDigest?: string,
+    binding?:string,
   ): Promise<WeixinMessage> {
     const raw: WeixinMessage = {
       from_user_id: "",
@@ -837,6 +989,8 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     const digest =
       contentDigest ?? crypto.createHash("sha256").update(JSON.stringify(itemList)).digest("hex");
     await this.assertSessionActive();
+    if(binding && (await this.outboundScope(toUserId)!==binding || await this.replyContext(toUserId)!==contextToken))
+      throw new ValidationError("weixin","Weixin reply authorization changed");
     if (!(await this.state!.claimSend(clientId, digest))) {
       const prior = await this.state!.sentStatus(clientId);
       if (prior && prior.digest !== digest)
@@ -849,6 +1003,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       );
     }
     try {
+      await this.assertBinding(toUserId,binding);
       const response = await this.protocol.sendMessage(
         { msg: raw },
         { signal: this.abortController!.signal },
@@ -907,6 +1062,30 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     return userId;
   }
 
+  private captureBinding(userId:string){
+    const promise=this.outboundScope(userId);
+    // Keep FIFO admission, even when the host ACL is asynchronously checked. A
+    // rejection may arrive before the queue slot runs and must not be unhandled.
+    void promise.catch(()=>{});
+    return promise;
+  }
+  private async assertBinding(userId:string,expected?:string){
+    if(expected!==undefined && await this.outboundScope(userId)!==expected)
+      throw new ValidationError("weixin","Weixin authorization changed");
+  }
+  private async outboundScope(userId:string):Promise<string|undefined>{
+    const batching=this.config.messageBatching;
+    if(!batching)return undefined;
+    const scope=await batching.authorizedScope(this.encodeThreadId({accountId:this.config.accountId,userId}));
+    if(!scope)throw new ValidationError("weixin","Weixin recipient is not authorized");
+    return scope;
+  }
+  private async replyContext(userId:string):Promise<string|undefined>{
+    const batching=this.config.messageBatching;
+    const scope=batching?await batching.authorizedScope(this.encodeThreadId({accountId:this.config.accountId,userId})):undefined;
+    if(batching&&!scope)return undefined;
+    return this.state!.getContextToken(userId,scope??undefined);
+  }
   private async assertSessionActive(): Promise<void> {
     this.abortController!.signal.throwIfAborted();
     await this.renewLease();

@@ -1,6 +1,6 @@
 {
   "name": "@azrael/chat-adapter-weixin",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "Weixin iLink bot adapter for Chat SDK",
   "type": "module",
   "main": "./dist/index.js",
@@ -22,7 +22,8 @@
     "THIRD_PARTY_NOTICES.md",
     "LICENSE.tencent",
     "examples",
-    "docs/设计/微信适配器.md"
+    "docs/设计/微信适配器.md",
+    "docs/设计/增强版收发与持久合并.md"
   ],
   "scripts": {
     "build": "tsup",
@@ -33,7 +34,8 @@
     "test:package": "node scripts/check-package.mjs"
   },
   "peerDependencies": {
-    "chat": "4.49.0"
+    "chat": "4.49.0",
+    "silk-wasm": "3.7.1"
   },
   "dependencies": {
     "@chat-adapter/shared": "4.49.0",
@@ -44,6 +46,7 @@
     "@types/node": "^24.0.0",
     "@vitest/coverage-v8": "4.1.12",
     "chat": "4.49.0",
+    "silk-wasm": "3.7.1",
     "tsup": "^8.3.5",
     "typescript": "^5.7.0",
     "vitest": "4.1.12"
@@ -61,5 +64,10 @@
     "wechat",
     "bot"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "peerDependenciesMeta": {
+    "silk-wasm": {
+      "optional": true
+    }
+  }
 }

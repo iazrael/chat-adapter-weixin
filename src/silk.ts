@@ -1,12 +1,6 @@
-/**
- * SILK → WAV transcoding for Weixin voice messages.
- *
- * Mirrors @tencent-weixin/openclaw-weixin: decode SILK to pcm_s16le via the
- * optional silk-wasm dependency, then wrap it in a WAV container. silk-wasm is
- * loaded with a dynamic import and the whole thing is best-effort: when it is
- * unavailable or decoding fails, callers fall back to the raw SILK bytes.
- */
-
+import type { Attachment } from "chat";
+import { Worker } from "node:worker_threads";
+import { createRequire } from "node:module";
 /** Default sample rate for Weixin voice messages. */
 const SILK_SAMPLE_RATE = 24_000;
 
@@ -46,17 +40,93 @@ function pcmBytesToWav(pcm: Uint8Array, sampleRate: number): Buffer {
   return buf;
 }
 
-/**
- * Try to transcode a SILK audio buffer to WAV using silk-wasm.
- * Returns a WAV Buffer on success, or null if silk-wasm is unavailable or
- * decoding fails (callers should fall back to the raw SILK bytes).
- */
-export async function silkToWav(silkBuf: Buffer): Promise<Buffer | null> {
+// The decoder only sees bounded local bytes; no URLs or credentials. A worker can
+// be terminated even when a malformed stream blocks synchronous WASM execution.
+const script = `
+const {parentPort,workerData}=require("node:worker_threads");
+(async()=>{
+ const codec=require(workerData.module);
+ if(!codec.isSilk(workerData.data))throw Error();
+ const duration=codec.getDuration(workerData.data);
+ if(!(duration>0 && duration<=120000))throw Error();
+ const {data}=await codec.decode(workerData.data,24000);
+ if(!data.length || data.length>5760000 || data.length%2)throw Error();
+ parentPort.postMessage(data);
+})().catch(()=>parentPort.postMessage(null));
+`;
+let decoding = false;
+export async function silkToWav(bytes: Buffer, signal?: AbortSignal): Promise<Buffer | null> {
+  signal?.throwIfAborted();
+  if (decoding || !bytes.length || bytes.length > 1024 * 1024) return null;
+  let module: string;
   try {
-    const { decode } = await import("silk-wasm");
-    const result = await decode(silkBuf, SILK_SAMPLE_RATE);
-    return pcmBytesToWav(result.data, SILK_SAMPLE_RATE);
+    module = createRequire(import.meta.url).resolve("silk-wasm");
   } catch {
     return null;
   }
+  let w: Worker;
+  try {
+    w = new Worker(script, {
+      eval: true,
+      workerData: { module, data: bytes },
+      resourceLimits: { maxOldGenerationSizeMb: 64 },
+    });
+  } catch {
+    return null;
+  }
+  decoding = true;
+  try {
+    const pcm = await new Promise<Uint8Array | null>((resolve) => {
+      const done = (v: Uint8Array | null) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        resolve(v);
+      };
+      const timer = setTimeout(() => done(null), 5000);
+      const abort = () => {
+        done(null);
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+      w.once("message", done);
+      w.once("error", () => done(null));
+      w.once("exit", () => done(null));
+      if (signal?.aborted) abort();
+    });
+    signal?.throwIfAborted();
+    return pcm && pcm.byteLength <= 5760000 ? pcmBytesToWav(pcm, SILK_SAMPLE_RATE) : null;
+  } finally {
+    try {
+      await w.terminate();
+    } finally {
+      decoding = false;
+    }
+  }
+}
+
+/** Labels the actual bytes, not the requested conversion. Original SILK is
+ * retained when the optional decoder cannot produce valid PCM. The returned
+ * closure is still bound to the same live account/session as the source. */
+export async function prepareVoiceAttachment(
+  attachment: Attachment,
+  signal: AbortSignal,
+  assertActive: () => Promise<void>,
+): Promise<Attachment> {
+  if (attachment.mimeType !== "audio/silk" || !attachment.fetchData) return attachment;
+  await assertActive();
+  const data = await attachment.fetchData();
+  const original = Buffer.isBuffer(data) ? Buffer.from(data) : Buffer.from(new Uint8Array(data));
+  const decoded = await silkToWav(original, signal);
+  const bytes = decoded ?? original;
+  await assertActive();
+  return {
+    ...attachment,
+    name: decoded ? "voice.wav" : "voice.silk",
+    mimeType: decoded ? "audio/wav" : "audio/silk",
+    size: bytes.length,
+    fetchData: async () => {
+      signal.throwIfAborted();
+      await assertActive();
+      return Buffer.from(bytes);
+    },
+  };
 }

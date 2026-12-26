@@ -17,7 +17,7 @@ try {
   const [pack] = JSON.parse(execFileSync(process.execPath, [npm, "pack", "--ignore-scripts", "--json", "--pack-destination", host], { cwd: root, encoding:"utf8" }));
   for (const path of ["dist/index.js", "dist/index.d.ts", manifest.bin["weixin-chat-adapter"],
     "LICENSE", "LICENSE.tencent", "THIRD_PARTY_NOTICES.md", "examples/live-smoke.mjs",
-    "docs/设计/微信适配器.md", "examples/offline.mjs", "examples/durable-inbox.mjs", "examples/restart-receipt.mjs"]) {
+    "docs/设计/微信适配器.md", "examples/offline.mjs", "examples/durable-inbox.mjs", "examples/restart-receipt.mjs", "docs/设计/增强版收发与持久合并.md", "examples/ordered-restart.mjs"]) {
     assert.ok(pack.files.some(file => file.path === path), `tarball missing ${path}`);
   }
   const deps = { [manifest.name]: "file:" + pack.filename, chat: manifest.peerDependencies.chat,
@@ -37,12 +37,23 @@ const persist: WeixinDurableInbound = async ({ accountId, eventId, message }) =>
 const config: WeixinAdapterConfig = { accountId: "fixture", ownerId: "owner", token: "synthetic", durableInbound: persist };
 const adapter = createWeixinAdapter(config);
 void adapter.postText(adapter.encodeThreadId({accountId: "fixture", userId: "owner"}), "ok", {sendId:"fixture-outbox"});
+void adapter.postOrdered(adapter.encodeThreadId({accountId: "fixture", userId: "owner"}), [{text:"one"},{file:{filename:"proof.txt",data:new Blob(["two"])}}], {sendId:"fixture-ordered"});
 `);
   run([join(root, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--skipLibCheck",
     "--target", "ES2022", "--module", "NodeNext", "host.mts"]);
   run([join(installed, pkg.bin["weixin-chat-adapter"]), "--help"]);
-  for (const entry of ["offline", "restart-receipt", "live-smoke"]) run([join(installed, `examples/${entry}.mjs`)]);
+  for (const entry of ["offline", "restart-receipt", "ordered-restart", "batched-consumer", "binding-race", "live-smoke"]) run([join(installed, `examples/${entry}.mjs`)]);
   run(["smoke.mjs"]);
+  // A freshly installed tarball must work without the optional decoder. Install it
+  // explicitly in the same disposable host for the second pass.
+  await copyFile(join(root,"scripts/consumer-voice.mjs"), join(host,"voice.mjs"));
+  const {encode}=await import("silk-wasm");
+  const {data}=await encode(Buffer.alloc(24000),24000);
+  await writeFile(join(host,"synthetic.silk"), data);
+  run(["voice.mjs", "without-codec"]);
+  run([npm,"install","--ignore-scripts","--no-audit","--no-fund","--prefer-offline","--save-exact","silk-wasm@3.7.1"]);
+  run(["voice.mjs","with-codec"]);
+
   console.log("Consumer tarball check passed:", manifest.name, manifest.version, pack.integrity);
 } finally {
   await rm(host, { recursive:true, force:true });
