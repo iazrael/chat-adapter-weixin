@@ -12,10 +12,14 @@ const dirs: string[] = [];
 afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
-function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), "wx-batch-test-"));
-  dirs.push(dir);
-  const path = join(dir, "batch.db");
+function fixture({ inMemory = false } = {}) {
+  const path = inMemory
+    ? ":memory:"
+    : (() => {
+        const dir = mkdtempSync(join(tmpdir(), "wx-batch-test-"));
+        dirs.push(dir);
+        return join(dir, "batch.db");
+      })();
   let db = new DatabaseSync(path),
     now = 0,
     binding: string | null = "v1";
@@ -44,6 +48,7 @@ function fixture() {
     },
     close: () => db.close(),
     reopen: () => {
+      if (inMemory) throw new Error("Restart requires a disk-backed fixture");
       db.close();
       db = new DatabaseSync(path);
     },
@@ -346,7 +351,9 @@ test("host commit followed by crash/reopen retries same id; one host durable row
   host.close();
 });
 test("pending-count backpressure, terminal-only GC and authorized event scope", async () => {
-  const f = fixture(),
+  // Validate the same real SQLite queries and transaction boundaries without
+  // hundreds of disk flushes on slow CI runners. Restart tests above use disk.
+  const f = fixture({ inMemory: true }),
     q = f.make();
   await f.connect(q);
   for (let i = 0; i < 128; i++)
