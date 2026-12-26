@@ -169,6 +169,7 @@ export async function uploadBufferToWeixin(params: {
   fetchFn?: WeixinFetch;
   cdnBaseUrl?: string;
   toUserId: string;
+  beforeNetwork?:()=>Promise<void>;
   buffer: Buffer;
   signal?: AbortSignal;
   mediaType: (typeof UploadMediaType)[keyof typeof UploadMediaType];
@@ -179,6 +180,7 @@ export async function uploadBufferToWeixin(params: {
   const aeskey = crypto.randomBytes(16);
   const rawfilemd5 = crypto.createHash("md5").update(params.buffer).digest("hex");
   const ciphertext = encryptAesEcb(params.buffer, aeskey);
+  if(params.beforeNetwork)await params.beforeNetwork();
   const uploadUrl = await params.protocol.getUploadUrl(
     {
       filekey,
@@ -192,6 +194,7 @@ export async function uploadBufferToWeixin(params: {
     },
     { signal: params.signal },
   );
+  if(params.beforeNetwork)await params.beforeNetwork();
   const downloadEncryptedQueryParam = await uploadCiphertextToCdn({
     fetchFn: params.fetchFn,
     cdnBaseUrl: params.cdnBaseUrl ?? DEFAULT_CDN_BASE_URL,

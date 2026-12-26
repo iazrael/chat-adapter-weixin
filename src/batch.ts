@@ -297,7 +297,9 @@ export class WeixinBatchInbox {
   private async scope(thread: string): Promise<string | null> {
     if (decodeThreadId(thread).accountId !== this.accountId)
       throw new Error("Weixin batch account mismatch");
-    const lease = await this.guard();
+    // Snapshot the host binding at API invocation, not the next task on the send queue.
+    const lease=this.active;
+    if(!lease || lease.signal.aborted)throw new Error("Weixin batch inbox inactive");
     const binding = await this.options.bindingFor(thread);
     await this.guard();
     if (this.active !== lease) throw new Error("Weixin batch lease changed");

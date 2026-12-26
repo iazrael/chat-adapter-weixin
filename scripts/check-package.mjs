@@ -42,7 +42,7 @@ void adapter.postOrdered(adapter.encodeThreadId({accountId: "fixture", userId: "
   run([join(root, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--skipLibCheck",
     "--target", "ES2022", "--module", "NodeNext", "host.mts"]);
   run([join(installed, pkg.bin["weixin-chat-adapter"]), "--help"]);
-  for (const entry of ["offline", "restart-receipt", "ordered-restart", "batched-consumer", "live-smoke"]) run([join(installed, `examples/${entry}.mjs`)]);
+  for (const entry of ["offline", "restart-receipt", "ordered-restart", "batched-consumer", "binding-race", "live-smoke"]) run([join(installed, `examples/${entry}.mjs`)]);
   run(["smoke.mjs"]);
   // A freshly installed tarball must work without the optional decoder. Install it
   // explicitly in the same disposable host for the second pass.

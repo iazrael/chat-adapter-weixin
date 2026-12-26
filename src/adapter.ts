@@ -350,11 +350,12 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     this.assertInitialized();
     const peer=this.assertThread(threadId);
     if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Invalid send ID");
+    const scope=await this.outboundScope(peer);
     await this.assertSessionActive();
-    return this.readOrderedReceipt(this.state!.withBindingScope(await this.outboundScope(peer)),threadId,peer,sendId);
+    return this.readOrderedReceipt(this.state!.withBindingScope(scope),threadId,peer,sendId,scope);
   }
 
-  private async readOrderedReceipt(state:WeixinRuntimeState,threadId:string,peer:string,sendId:string):Promise<OrderedReceipt|null>{
+  private async readOrderedReceipt(state:WeixinRuntimeState,threadId:string,peer:string,sendId:string,binding?:string):Promise<OrderedReceipt|null>{
     const kinds=await state.planKinds(peer,sendId);
     if (!kinds) return null;
     const parts=await Promise.all(kinds.map(async(kind,index)=>{
@@ -362,6 +363,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       const receipt=await state.partReceipt(clientId);
       return {index,clientId,kind,status:receipt?.status ?? "not-attempted" as const,messageId:receipt?.messageId};
     }));
+    await this.assertBinding(peer,binding);
     return {sendId,threadId,parts};
   }
 
@@ -373,10 +375,12 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     // Bound copied media and waiting work: at most one prepared plan per adapter.
     if (this.orderedPending>=8) throw new ValidationError("weixin","Ordered send queue is full");
     this.orderedPending++;
+    const captured=this.captureBinding(peer);
     const run=this.sendQueue.then(async()=>{
       this.assertInitialized();
       await this.assertSessionActive();
-      const binding=await this.outboundScope(peer);
+      const binding=await captured;
+      await this.assertBinding(peer,binding);
       const state=this.state!.withBindingScope(binding);
       const context=await this.replyContext(peer);
       if(!context) throw new ValidationError("weixin","No valid conversation context");
@@ -394,14 +398,14 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         const clientId=this.orderedId(threadId,sendId,index);
         const prior=await state.partReceipt(clientId);
         if(prior?.status==="accepted") continue;
-        if(prior) throw new WeixinOrderedError((await this.readOrderedReceipt(state,threadId,peer,sendId))!);
+        if(prior) throw new WeixinOrderedError((await this.readOrderedReceipt(state,threadId,peer,sendId,binding))!);
         try {
           await this.assertSessionActive();
           if(binding && await this.outboundScope(peer)!==binding)throw new Error("Weixin binding changed");
           let item:MessageItem;
           if (p.kind==="text") item={type:MessageItemType.TEXT,text_item:{text:p.text}};
           else {
-            const upload=await uploadBufferToWeixin({protocol:this.protocol,fetchFn:this.fetchFn,cdnBaseUrl:this.config.cdnBaseUrl,toUserId:peer,buffer:p.bytes,mediaType:p.mediaType,signal:this.abortController!.signal});
+            const upload=await uploadBufferToWeixin({beforeNetwork:()=>this.assertBinding(peer,binding),protocol:this.protocol,fetchFn:this.fetchFn,cdnBaseUrl:this.config.cdnBaseUrl,toUserId:peer,buffer:p.bytes,mediaType:p.mediaType,signal:this.abortController!.signal});
             item=uploadedToMessageItem({uploaded:upload,kind:p.kind,fileName:p.name});
           }
           await this.assertSessionActive();
@@ -411,10 +415,10 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         } catch(error) {
           if(error instanceof WeixinSendError && error.outcome==="rejected") await state.finishPart(clientId,"rejected");
           if (error instanceof WeixinProtocolError && (error.errcode===-14 || error.ret===-14)) await this.pauseSession();
-          throw new WeixinOrderedError((await this.readOrderedReceipt(state,threadId,peer,sendId))!);
+          throw new WeixinOrderedError((await this.readOrderedReceipt(state,threadId,peer,sendId,binding))!);
         }
       }
-      return (await this.readOrderedReceipt(state,threadId,peer,sendId))!;
+      return (await this.readOrderedReceipt(state,threadId,peer,sendId,binding))!;
     }).finally(()=>{this.orderedPending--;});
     this.sendQueue=run.catch(()=>undefined);
     return run;
@@ -434,11 +438,13 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       throw new ValidationError("weixin", "Invalid send ID");
     if (this.mediaSendPending) throw new ValidationError("weixin", "Another media send is pending");
     this.mediaSendPending = true;
+    const captured=this.captureBinding(userId);
     const run = this.sendQueue
       .then(async () => {
         this.assertInitialized();
         await this.assertSessionActive();
-        const binding=await this.outboundScope(userId);
+        const binding=await captured;
+        await this.assertBinding(userId,binding);
         const ctx = await this.replyContext(userId);
         if (!ctx) throw new ValidationError("weixin", "No valid conversation context");
         const buffer =
@@ -485,6 +491,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         let uploaded;
         try {
           uploaded = await uploadBufferToWeixin({
+            beforeNetwork:()=>this.assertBinding(userId,binding),
             protocol: this.protocol,
             fetchFn: this.fetchFn,
             cdnBaseUrl: this.config.cdnBaseUrl,
@@ -533,10 +540,12 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     const sendId = options.sendId ?? createClientId();
     if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId))
       throw new ValidationError("weixin", "Invalid send ID");
+    const captured=this.captureBinding(userId);
     const run = this.sendQueue.then(async () => {
       this.assertInitialized();
       await this.assertSessionActive();
-      const binding=await this.outboundScope(userId);
+      const binding=await captured;
+      await this.assertBinding(userId,binding);
       const contextToken = await this.replyContext(userId);
       if (!contextToken)
         throw new ValidationError(
@@ -651,19 +660,22 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
   private async enqueueTyping(threadId: string, status: number): Promise<void> {
     this.assertInitialized();
     const userId = this.assertThread(threadId);
+    const captured=this.captureBinding(userId);
     const run = this.sendQueue.then(async () => {
       await this.assertSessionActive();
+      const binding=await captured;await this.assertBinding(userId,binding);
       const contextToken = await this.replyContext(userId);
       if (!contextToken) throw new ValidationError("weixin", "No valid conversation context");
-      await this.sendTyping(userId, contextToken, status);
+      await this.sendTyping(userId, contextToken, status,binding);
     });
     this.sendQueue = run.catch(() => undefined);
     await run;
   }
 
-  private async sendTyping(userId: string, contextToken: string, status: number): Promise<void> {
+  private async sendTyping(userId: string, contextToken: string, status: number,binding?:string): Promise<void> {
     const signal = this.abortController!.signal;
     try {
+      await this.assertBinding(userId,binding);
       const config = await this.protocol.getConfig(
         { ilinkUserId: userId, contextToken },
         { signal },
@@ -672,6 +684,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       await this.assertSessionActive();
       if(this.config.messageBatching && await this.replyContext(userId)!==contextToken)
         throw new ValidationError("weixin","Weixin typing authorization changed");
+      await this.assertBinding(userId,binding);
       await this.protocol.sendTyping(
         { ilink_user_id: userId, typing_ticket: config.typing_ticket, status },
         { signal },
@@ -977,6 +990,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       );
     }
     try {
+      await this.assertBinding(toUserId,binding);
       const response = await this.protocol.sendMessage(
         { msg: raw },
         { signal: this.abortController!.signal },
@@ -1035,6 +1049,17 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     return userId;
   }
 
+  private captureBinding(userId:string){
+    const promise=this.outboundScope(userId);
+    // Keep FIFO admission, even when the host ACL is asynchronously checked. A
+    // rejection may arrive before the queue slot runs and must not be unhandled.
+    void promise.catch(()=>{});
+    return promise;
+  }
+  private async assertBinding(userId:string,expected?:string){
+    if(expected!==undefined && await this.outboundScope(userId)!==expected)
+      throw new ValidationError("weixin","Weixin authorization changed");
+  }
   private async outboundScope(userId:string):Promise<string|undefined>{
     const batching=this.config.messageBatching;
     if(!batching)return undefined;
