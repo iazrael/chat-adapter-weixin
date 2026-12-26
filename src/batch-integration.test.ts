@@ -180,3 +180,80 @@ it("cannot send replies from a revoked/rebound inbox using the previous reply co
     db.close();
   }
 });
+
+it("quarantines pending items when a restarted adapter narrows the owner, and keeps failed media ordinals", async () => {
+  const db = new DatabaseSync(":memory:"),
+    state = createMemoryState();
+  let now = 0;
+  const calls: WeixinInboundBatch[] = [];
+  const key = Buffer.alloc(16, 1),
+    cipher = encryptAesEcb(Buffer.from("ok"), key);
+  const b1 = { type: 2, image_item: {} },
+    b2 = {
+      type: 2,
+      image_item: { media: { encrypt_query_param: "safe", aes_key: key.toString("base64") } },
+    };
+  const getUpdates = async () => ({
+    get_updates_buf: "x",
+    msgs: [
+      {
+        message_id: "a",
+        message_type: 1,
+        from_user_id: "peer",
+        item_list: [b1, { type: 1, text_item: { text: "hello" } }, b2],
+      },
+    ],
+  });
+  const create = (ownerId?: string) => {
+    const inbox = new WeixinBatchInbox({
+      db,
+      accountId: "bot",
+      bindingFor: () => "fixed",
+      receive: async (b) => {
+        calls.push(b);
+      },
+      clock: () => now,
+    });
+    const a = new WeixinAdapter({
+      accountId: "bot",
+      token: "same",
+      ownerId,
+      polling: { enabled: false },
+      mediaEnabled: true,
+      messageBatching: inbox,
+      fetchFn: async () => new Response(new Uint8Array(cipher)),
+      protocolClient: { getUpdates } as unknown as WeixinProtocolClient,
+    });
+    return {
+      a,
+      inbox,
+      chat: new Chat({ adapters: { weixin: a }, state, userName: "fixture", logger: "silent" }),
+    };
+  };
+  let active = create();
+  const tid = active.a.encodeThreadId({ accountId: "bot", userId: "peer" });
+  try {
+    await active.chat.initialize();
+    await active.a.pollOnce();
+    const ev = await active.inbox.resolveReference(tid, "a");
+    expect(ev?.attachments.map((x) => [x.index, x.status])).toEqual([
+      [0, "failed"],
+      [1, "stored"],
+    ]);
+    expect(ev?.parts.map((x) => (x.type === "text" ? x.text : x.index))).toEqual([0, "hello", 1]);
+    const ref = ev!.attachments[1].ref!;
+    expect(await active.inbox.readAttachment(tid, ref)).toEqual(Buffer.from("ok"));
+    await active.a.disconnect();
+    active = create("new-owner");
+    now += 2100;
+    await active.chat.initialize();
+    await active.inbox.flushDue();
+    expect(calls).toHaveLength(0);
+    expect(active.inbox.status().quarantined).toBe(1);
+    expect(await active.inbox.resolveReference(tid, "a")).toBeNull();
+    await expect(active.inbox.readAttachment(tid, ref)).rejects.toThrow();
+  } finally {
+    await active.a.disconnect();
+    db.close();
+  }
+});

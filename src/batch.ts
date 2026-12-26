@@ -75,6 +75,7 @@ export interface WeixinBatchOptions {
   clock?: () => number;
 }
 interface BatchStart {
+  allowsThread?:(thread:string)=>boolean;
   credentialScope: string;
   assertActive: () => Promise<void>;
   signal: AbortSignal;
@@ -300,6 +301,7 @@ export class WeixinBatchInbox {
     // Snapshot the host binding at API invocation, not the next task on the send queue.
     const lease=this.active;
     if(!lease || lease.signal.aborted)throw new Error("Weixin batch inbox inactive");
+    if(lease.allowsThread && !lease.allowsThread(thread))return null;
     const binding = await this.options.bindingFor(thread);
     await this.guard();
     if (this.active !== lease) throw new Error("Weixin batch lease changed");

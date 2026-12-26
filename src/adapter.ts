@@ -138,7 +138,8 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       this.abortController = new AbortController();
       if (this.config.messageBatching) {
         await this.config.messageBatching.start({
-          credentialScope: crypto.createHash("sha256").update(this.config.token).digest("hex"),
+          credentialScope: hash(JSON.stringify([this.config.token,this.config.ownerId??null,this.config.baseUrl,this.config.cdnBaseUrl,this.config.orderedSending?.bindingVersion??null])),
+          allowsThread:threadId=>{try{this.assertThread(threadId);return true;}catch{return false;}},
           signal: this.abortController.signal, assertActive: () => this.assertSessionActive(),
         });
       }
@@ -872,7 +873,6 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     );
     const parsed = this.parseMessage(enriched);
     if (this.config.structuredReferences) parsed.raw.references=references(raw.item_list);
-    const failures:{index:number,code:string}[]=[];
     const parts:({type:"text";index:number;text:string}|{type:"attachment";index:number})[]=[];
     const signal=this.abortController!.signal;
     const guard=()=>this.assertSessionActive();
@@ -900,8 +900,12 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
           });
         } catch {attachment=null;}
         if(!attachment) {
-          if(!descriptor.item.voice_item?.text)failures.push({index:idx,code:"invalid-attachment"});
-          continue;
+          if(!batching || descriptor.item.voice_item?.text)continue;
+          // Keep a failed slot at the same ordinal as its incoming descriptor;
+          // interleaved text, quote metadata and subsequent media keep their indices.
+          attachment={type:descriptor.item.type===MessageItemType.IMAGE?"image":descriptor.item.type===MessageItemType.VIDEO?"video":descriptor.item.type===MessageItemType.VOICE?"audio":"file",
+            name:"unavailable",fetchData:async()=>{throw new WeixinMediaError("permanent","invalid-attachment");}};
+
         }
         if(!batching && this.config.voiceFormat==="wav" && attachment.mimeType==="audio/silk") {
           // A permanently invalid CDN descriptor must not poison the poll cursor.
@@ -923,7 +927,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         prepareAttachment:this.config.voiceFormat==="wav"?(a:Attachment)=>prepareVoiceAttachment(a,signal,guard):undefined,
         prepareContext:typeof raw.context_token==="string" && raw.context_token ?
           (scope:string)=>this.state!.setContextToken(userId,raw.context_token!,scope):undefined,
-        references:parsed.raw.references,parts,attachmentFailures:failures});
+        references:parsed.raw.references,parts});
       return;
     }
     if (typeof raw.context_token === "string" && raw.context_token)
