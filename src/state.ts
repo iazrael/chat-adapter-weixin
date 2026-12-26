@@ -27,18 +27,18 @@ export class WeixinRuntimeState {
     await this.state.set(this.key("cursor"), value);
   }
 
-  async setContextToken(userId: string, token: string): Promise<void> {
+  async setContextToken(userId: string, token: string, bindingScope?:string): Promise<void> {
     if (!userId || !token) return;
     await this.state.set(
-      this.key("context", this.credentialId, userId),
+      this.key("context", this.credentialId, userId,...(bindingScope?[bindingScope]:[])),
       token,
       CONTEXT_TOKEN_TTL_MS,
     );
   }
 
-  async getContextToken(userId: string): Promise<string | undefined> {
+  async getContextToken(userId: string, bindingScope?:string): Promise<string | undefined> {
     return (
-      (await this.state.get<string>(this.key("context", this.credentialId, userId))) ?? undefined
+      (await this.state.get<string>(this.key("context", this.credentialId, userId,...(bindingScope?[bindingScope]:[])))) ?? undefined
     );
   }
 

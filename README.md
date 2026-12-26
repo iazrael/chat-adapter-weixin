@@ -168,3 +168,16 @@ the adapter; the host must never restore those IDs as new outbox work.
 `examples/ordered-restart.mjs` exercises the packaged API with reopened SQLite
 and synthetic iLink responses; its in-process lease is not a multi-process
 production StateAdapter.
+
+### 0.4：跨重启的连续私聊收件（默认关闭）
+
+同一用户快速发「文字、图片、图片、文字」，宿主可以只启动一次 Agent，同时保留四个原事件和附件顺序。用 `new WeixinBatchInbox({db,accountId,bindingFor,receive})` 并传入 `messageBatching`；不要同时传旧的 `durableInbound`。默认等最后一条后 2 秒，最迟第一条后 8 秒，满 10 条提前封批。以 `/` 开头的命令独立交付。
+
+- `bindingFor(threadId)` 返回**当前有效、不可复用**的宿主绑定版本或 `null`。解绑、换人或账号凭据变化后，不得给新身份交付旧消息或附件。
+- `receive(batch)` 只把 `batch.id` 与原事件**幂等写入宿主持久 inbox**，事务成功才返回。不要在此直接调用 Agent 或第三方服务；进程崩溃后同一 ID 可能重投。已入宿主 inbox 之后的外部动作不保证恰好一次。
+- 默认附件关闭。显式 `mediaEnabled:true` 后，先持久化授权附件的字节/结果，再推进游标。通过 `inbox.readAttachment(threadId, ref)` 读取，不提供外部 URL；宿主应保护数据库、备份以及 WAL 文件，在私有目录使用 0600/0700 或 Windows 用户 ACL。诊断日志不要打印 envelope 正文。
+- `structuredReferences:true` 将引用预览与本轮正文分开（合并模式自动开启），仅凭同一私聊与绑定可解引用。协议没有提供真实引用 ID 时不猜测。
+- `voiceFormat:"wav"` 只改变**接收**无转写 SILK 的处理，可在宿主额外安装 `silk-wasm@3.7.1`；解码成功才返回 WAV，否则仍给原 SILK 与正确 MIME。MP3、AMR 不改。可以发送音频文件，不是原生微信语音条。
+- **回滚前**先停止接收新消息、交付完已封批的数据，并对账未确认发送。旧版本不能消费新 inbox，别清库。
+
+[离线可运行的 SQLite 宿主示例](examples/batched-consumer.mjs)展示公开 API、进程重开和 host receipt。示例中的内存 Chat state 仅作夹具；生产要配共享、持久、支持原子 claim/租约的 Chat SDK StateAdapter。

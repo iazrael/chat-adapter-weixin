@@ -42,12 +42,17 @@ export function resolveConfig(config: WeixinAdapterConfig = {}): ResolvedWeixinA
     );
   }
 
+  if (config.messageBatching && config.durableInbound) throw new Error("Choose batching or durableInbound, not both");
+  if (config.messageBatching && config.messageBatching.accountId !== accountId) throw new Error("Batch account mismatch");
   return {
     accountId,
     token,
     mediaEnabled: config.mediaEnabled === true,
     ownerId: config.ownerId,
     orderedSending: config.orderedSending,
+    structuredReferences: config.structuredReferences || Boolean(config.messageBatching),
+    voiceFormat: config.voiceFormat,
+    messageBatching: config.messageBatching,
     trustedApiOrigins: config.trustedApiOrigins,
     durableInbound: config.durableInbound,
     onConnectionState: config.onConnectionState,

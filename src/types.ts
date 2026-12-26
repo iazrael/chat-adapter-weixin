@@ -12,6 +12,10 @@ export interface WeixinAdapterConfig {
   mediaEnabled?: boolean;
   /** Opt in to ordered multi-message posting. Use postOrdered and a stable ID for durable retries. */
   orderedSending?: import("./ordered.js").OrderedOptions;
+  /** Separate quoted content from this message. */
+  structuredReferences?: boolean;
+  voiceFormat?: "original"|"wav";
+  messageBatching?: import("./batch.js").WeixinBatchInbox;
   ownerId?: string;
   durableInbound?: WeixinDurableInbound;
   onConnectionState?: (state: WeixinConnectionState) => void;
@@ -40,6 +44,10 @@ export interface ResolvedWeixinAdapterConfig {
   mediaEnabled?: boolean;
   /** Opt in to ordered multi-message posting. Use postOrdered and a stable ID for durable retries. */
   orderedSending?: import("./ordered.js").OrderedOptions;
+  /** Separate quoted content from this message. */
+  structuredReferences?: boolean;
+  voiceFormat?: "original"|"wav";
+  messageBatching?: import("./batch.js").WeixinBatchInbox;
   ownerId?: string;
   durableInbound?: WeixinDurableInbound;
   onConnectionState?: (state: WeixinConnectionState) => void;
@@ -148,7 +156,9 @@ export interface VideoItem {
   thumb_width?: number;
 }
 
+export interface PartialText { start:string; end:string; startindex:number; endindex:number; quotemd5:string }
 export interface RefMessage {
+  svr_id?:string; partial_text?:PartialText;
   message_item?: MessageItem;
   title?: string;
 }
@@ -168,6 +178,8 @@ export interface MessageItem {
 }
 
 export interface WeixinMessage {
+  /** Sanitized structured inbound metadata; never a transport capability. */
+  references?: import("./references.js").WeixinReference[];
   seq?: number;
   message_id?: number | string;
   from_user_id?: string;

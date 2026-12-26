@@ -42,8 +42,18 @@ void adapter.postOrdered(adapter.encodeThreadId({accountId: "fixture", userId: "
   run([join(root, "node_modules/typescript/bin/tsc"), "--noEmit", "--strict", "--skipLibCheck",
     "--target", "ES2022", "--module", "NodeNext", "host.mts"]);
   run([join(installed, pkg.bin["weixin-chat-adapter"]), "--help"]);
-  for (const entry of ["offline", "restart-receipt", "ordered-restart", "live-smoke"]) run([join(installed, `examples/${entry}.mjs`)]);
+  for (const entry of ["offline", "restart-receipt", "ordered-restart", "batched-consumer", "live-smoke"]) run([join(installed, `examples/${entry}.mjs`)]);
   run(["smoke.mjs"]);
+  // A freshly installed tarball must work without the optional decoder. Install it
+  // explicitly in the same disposable host for the second pass.
+  await copyFile(join(root,"scripts/consumer-voice.mjs"), join(host,"voice.mjs"));
+  const {encode}=await import("silk-wasm");
+  const {data}=await encode(Buffer.alloc(24000),24000);
+  await writeFile(join(host,"synthetic.silk"), data);
+  run(["voice.mjs", "without-codec"]);
+  run([npm,"install","--ignore-scripts","--no-audit","--no-fund","--prefer-offline","--save-exact","silk-wasm@3.7.1"]);
+  run(["voice.mjs","with-codec"]);
+
   console.log("Consumer tarball check passed:", manifest.name, manifest.version, pack.integrity);
 } finally {
   await rm(host, { recursive:true, force:true });

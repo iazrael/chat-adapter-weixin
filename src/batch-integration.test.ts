@@ -1,0 +1,177 @@
+// Through real Chat SDK initialize -> adapter.pollOnce -> fake iLink and CDN.
+// A failed download must not ACK the page; reopening SQLite must not refetch an
+// event committed before the cursor write (nor a now-revoked attachment).
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { Chat } from "chat";
+import { createMemoryState } from "@chat-adapter/state-memory";
+import { expect, it, vi } from "vitest";
+import { WeixinAdapter } from "./adapter.js";
+import { WeixinBatchInbox, type WeixinInboundBatch } from "./batch.js";
+import { encryptAesEcb } from "./media.js";
+import type { WeixinProtocolClient } from "./protocol.js";
+it("persists received media before cursor, dispatches in order after reopen, isolates the owner", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "weixin-batch-e2e-")),
+    dbPath = join(dir, "batch.sqlite");
+  const bytes = Buffer.from("synthetic"),
+    key = Buffer.alloc(16, 1),
+    cipher = encryptAesEcb(bytes, key);
+  const image = (id: string) => ({
+    type: 2,
+    msg_id: id,
+    image_item: { media: { aes_key: key.toString("base64"), encrypt_query_param: "secret-cap" } },
+  });
+  const text = (s: string) => ({ type: 1, text_item: { text: s } });
+  const envelope = (id: string, items: unknown[], from = "peer") => ({
+    message_id: id,
+    from_user_id: from,
+    to_user_id: "account",
+    message_type: 1,
+    item_list: items,
+  });
+  let transient = true,
+    fetches = 0;
+  const fetchFn: typeof fetch = async () => {
+    fetches++;
+    if (transient) {
+      transient = false;
+      return new Response(null, { status: 503 });
+    }
+    return new Response(new Uint8Array(cipher));
+  };
+  const getUpdates = vi.fn(async () => ({
+    ret: 0,
+    get_updates_buf: "next",
+    msgs: [
+      envelope("0", [image("bad")], "other"),
+      envelope("1", [text("one")]),
+      envelope("2", [image("two")]),
+      envelope("3", [image("three")]),
+      envelope("4", [text("four")]),
+    ],
+  }));
+  const all: WeixinInboundBatch[] = [];
+  // Artificial crash just before cursor write, after all events have committed.
+  const state = createMemoryState(),
+    original = state.set.bind(state);
+  let crash = true;
+  state.set = async (k, v, t) => {
+    if (crash && v === "next") {
+      crash = false;
+      throw Error("injected cursor failure");
+    }
+    return original(k, v, t);
+  };
+  let now = 1000;
+  try {
+    for (const generation of [0, 1]) {
+      const db = new DatabaseSync(dbPath);
+      const inbox = new WeixinBatchInbox({
+        db,
+        accountId: "account",
+        bindingFor: () => "owner-v1",
+        receive: async (b) => {
+          all.push(b);
+        },
+        clock: () => now,
+      });
+      const a = new WeixinAdapter({
+        accountId: "account",
+        ownerId: "peer",
+        token: "fixture",
+        polling: { enabled: false },
+        mediaEnabled: true,
+        messageBatching: inbox,
+        fetchFn,
+        protocolClient: { getUpdates } as unknown as WeixinProtocolClient,
+      });
+      const chat = new Chat({ adapters: { weixin: a }, userName: "fixture", state, logger: "silent" });
+      await chat.initialize();
+      try {
+        if (!generation) {
+          await expect(a.pollOnce()).rejects.toThrow();
+          expect(fetches).toBe(1);
+          expect(all).toHaveLength(0);
+          await expect(a.pollOnce()).rejects.toThrow("injected cursor");
+          expect(fetches).toBe(3);
+          expect(all).toHaveLength(0);
+        } else {
+          await a.pollOnce();
+          expect(fetches).toBe(3);
+          now += 2100;
+          await inbox.flushDue();
+          expect(all).toHaveLength(1);
+          expect(JSON.stringify(all[0])).toContain("four");
+          expect(JSON.stringify(all[0])).not.toMatch(/secret-cap|aes_key|fixture|other/);
+        }
+      } finally {
+        await a.disconnect();
+        db.close();
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("cannot send replies from a revoked/rebound inbox using the previous reply context", async () => {
+  const db = new DatabaseSync(":memory:");
+  let binding: string | null = "v1",
+    msgId = "1";
+  const sendMessage = vi.fn(async () => ({ message_id: "one" }));
+  const getUpdates = async () => ({
+    get_updates_buf: "ok",
+    msgs: [
+      {
+        message_id: msgId,
+        from_user_id: "peer",
+        to_user_id: "bot",
+        context_token: "private-fixture",
+        message_type: 1,
+        item_list: [{ type: 1, text_item: { text: "hi" } }],
+      },
+    ],
+  });
+  const batch = new WeixinBatchInbox({
+    db,
+    accountId: "bot",
+    bindingFor: () => binding,
+    receive: async () => {},
+  });
+  const a = new WeixinAdapter({
+    accountId: "bot",
+    token: "fixture",
+    ownerId: "peer",
+    polling: { enabled: false },
+    messageBatching: batch,
+    protocolClient: { getUpdates, sendMessage } as unknown as WeixinProtocolClient,
+  });
+  const chat = new Chat({
+    adapters: { weixin: a },
+    state: createMemoryState(),
+    userName: "bot",
+    logger: "silent",
+  });
+  await chat.initialize();
+  try {
+    const thread = a.encodeThreadId({ accountId: "bot", userId: "peer" });
+    await a.pollOnce();
+    await a.postText(thread, "yes", { sendId: "1" });
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    binding = null;
+    await expect(a.postText(thread, "denied", { sendId: "2" })).rejects.toThrow();
+    binding = "v2";
+    await a.pollOnce(); // stale event from v1 must not grant reply capability to v2
+    await expect(a.postText(thread, "still denied", { sendId: "3" })).rejects.toThrow();
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    msgId = "2";
+    await a.pollOnce();
+    await a.postText(thread, "now allowed", { sendId: "4" });
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+  } finally {
+    await a.disconnect();
+    db.close();
+  }
+});
