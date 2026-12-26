@@ -794,10 +794,27 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     if (Number.isSafeInteger(resp.longpolling_timeout_ms) && resp.longpolling_timeout_ms! >= 1000) {
       this.nextPollTimeoutMs = Math.min(resp.longpolling_timeout_ms!, 120000);
     }
-    for (const raw of resp.msgs ?? []) {
-      signal.throwIfAborted();
-      await this.processInbound(raw);
+    const incoming=resp.msgs??[];
+    const batching=this.config.messageBatching;
+    // The page is already here; serial CDN loads must not distort the arrival
+    // of later messages. Reservations are bounded, scope/identity-only hints,
+    // never ACKs or permission to download. Release them on every error path.
+    const page: WeixinMessage[] = [];
+    for(let offset=0;offset<incoming.length;offset+=128){
+      const slice=incoming.slice(offset,offset+128);
+      const echo=await Promise.all(slice.map(raw=>raw?.client_id?this.state!.isSentClientId(raw.client_id):false));
+      page.push(...slice.filter((_,i)=>!echo[i]));
     }
+    const release=batching?.observe(page.flatMap(raw=>{
+      if(!this.validInbound(raw)||!stableMessageId(raw)||!Array.isArray(raw.item_list))return [];
+      if(!this.config.mediaEnabled && !raw.item_list.some(i=>i?.type===MessageItemType.TEXT))return [];
+      const threadId=this.encodeThreadId({accountId:this.config.accountId,userId:raw.from_user_id!});
+      return [{threadId,eventId:this.eventId(raw,raw.from_user_id!),text:raw.item_list.length>100?"":this.inboundText(raw.item_list)}];
+    }));
+    try {
+      await release?.ready;
+      for(const raw of page){signal.throwIfAborted();await this.processInbound(raw);}
+    } finally {release?.();}
     await this.renewLease();
     signal.throwIfAborted();
     if (typeof resp.get_updates_buf === "string")
@@ -812,21 +829,19 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       .digest("hex")}`;
   }
 
+  private validInbound(raw:WeixinMessage):boolean{
+    return !!raw && !raw.group_id && !raw.delete_time_ms && raw.message_type===MessageType.USER &&
+      (raw.message_state===undefined || raw.message_state===MessageState.FINISH) &&
+      validUser(raw.from_user_id) && raw.from_user_id!==this.config.accountId &&
+      (!raw.to_user_id || raw.to_user_id===this.config.accountId) &&
+      (!this.config.ownerId || raw.from_user_id===this.config.ownerId);
+  }
+  private inboundText(items:MessageItem[]):string{
+    return bodyFromItemList((this.config.structuredReferences ? items.map(i=>({...i,ref_msg:undefined})) : items).filter(
+      i=>i?.type===MessageItemType.TEXT || (this.config.mediaEnabled && i?.type===MessageItemType.VOICE)));
+  }
   private async processInbound(raw: WeixinMessage): Promise<void> {
-    if (!this.chat || !this.state) return;
-    if (
-      !raw ||
-      raw.group_id ||
-      raw.delete_time_ms ||
-      raw.message_type !== MessageType.USER ||
-      (raw.message_state !== undefined && raw.message_state !== MessageState.FINISH) ||
-      !validUser(raw.from_user_id) ||
-      raw.from_user_id === this.config.accountId ||
-      (raw.to_user_id && raw.to_user_id !== this.config.accountId) ||
-      (this.config.ownerId && raw.from_user_id !== this.config.ownerId) ||
-      (await this.state.isSentClientId(raw.client_id))
-    )
-      return;
+    if (!this.chat || !this.state || !this.validInbound(raw)) return;
     const userId = raw.from_user_id!;
     // Filter account, sender and conversation before constructing any attachment capability.
     if (
@@ -850,13 +865,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         text:"",attachments:[],attachmentFailures:[{index:0,code:"item-count-limit"}]});
       return;
     }
-    const text = bodyFromItemList(
-      (this.config.structuredReferences ? raw.item_list.map(i=>({...i,ref_msg:undefined})) : raw.item_list).filter(
-        (item) =>
-          item?.type === MessageItemType.TEXT ||
-          (this.config.mediaEnabled && item?.type === MessageItemType.VOICE),
-      ),
-    );
+    const text=this.inboundText(raw.item_list);
     const enriched = this.state.enrichMessage(
       {
         message_id: raw.message_id,

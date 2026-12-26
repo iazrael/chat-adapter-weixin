@@ -405,3 +405,240 @@ test("scoped reply context before event commit/delivery; retries only same bindi
   await q.stop();
   f.close();
 });
+test("pending CDN extends quiet deadline of own group, never another DM", async () => {
+  const f = fixture(),
+    q = f.make();
+  await f.connect(q);
+  let release!: () => void, started!: () => void;
+  const hold = new Promise<void>((r) => (release = r)),
+    entered = new Promise<void>((r) => (started = r));
+  f.t(1000);
+  await q.ingest({ threadId: a, eventId: "1", text: "compare", attachments: [] });
+  await q.ingest({ threadId: b, eventId: "other", text: "other", attachments: [] });
+  f.t(1100);
+  const pending = q.ingest({
+    threadId: a,
+    eventId: "2",
+    text: "",
+    attachments: [
+      {
+        type: "image",
+        fetchData: async () => {
+          started();
+          await hold;
+          return Buffer.from("image");
+        },
+      },
+    ],
+  });
+  await entered;
+  f.t(3000);
+  await q.flushDue();
+  expect(f.delivered.map((x) => x.events.map((e) => e.eventId))).toEqual([["other"]]);
+  release();
+  await pending;
+  f.t(3100);
+  await q.ingest({ threadId: a, eventId: "3", text: "compare these", attachments: [] });
+  f.t(6000);
+  await q.flushDue();
+  expect(f.delivered.map((x) => x.events.map((e) => e.eventId))).toEqual([["other"], ["1", "2", "3"]]);
+  expect(f.delivered[1].events[1].receivedAt).toBe(1100);
+  await q.stop();
+  f.close();
+});
+test("same-page reservations bridge successive slow media and release on failed poll", async () => {
+  const f = fixture(),
+    q = f.make();
+  await f.connect(q);
+  f.t(1000);
+  await q.ingest({ threadId: a, eventId: "1", text: "compare", attachments: [] });
+  f.t(1100);
+  const drop = q.observe([
+    { threadId: a, eventId: "2" },
+    { threadId: a, eventId: "3" },
+    { threadId: a, eventId: "4", text: "compare these" },
+  ]);
+  try {
+    let release!: () => void, started!: () => void;
+    const hold = new Promise<void>((r) => (release = r)),
+      entered = new Promise<void>((r) => (started = r));
+    const pending = q.ingest({
+      threadId: a,
+      eventId: "2",
+      text: "",
+      attachments: [
+        {
+          type: "image",
+          fetchData: async () => {
+            started();
+            await hold;
+            return Buffer.from("image");
+          },
+        },
+      ],
+    });
+    await entered;
+    f.t(4000);
+    await q.flushDue();
+    expect(f.delivered).toHaveLength(0);
+    release();
+    await pending;
+    f.t(4500);
+    await q.flushDue();
+    expect(f.delivered).toHaveLength(0);
+    await q.ingest({
+      threadId: a,
+      eventId: "3",
+      text: "",
+      attachments: [{ type: "image", data: Buffer.from("img") }],
+    });
+    await q.ingest({ threadId: a, eventId: "4", text: "compare these", attachments: [] });
+  } finally {
+    drop();
+  }
+  await q.flushDue();
+  expect(f.delivered.map((x) => x.events.map((e) => e.eventId))).toEqual([["1", "2", "3", "4"]]);
+  f.t(5000);
+  await q.ingest({ threadId: a, eventId: "5", text: "x", attachments: [] });
+  f.t(5100);
+  const abandoned = q.observe([{ threadId: a, eventId: "6", text: "pending" }]);
+  f.t(7000);
+  await q.flushDue();
+  expect(f.delivered).toHaveLength(1);
+  abandoned();
+  await q.flushDue();
+  expect(f.delivered).toHaveLength(2);
+  await q.stop();
+  f.close();
+});
+test("hard deadline seals despite reserved pending data; command reservations cannot extend prior group", async () => {
+  const f = fixture(),
+    q = f.make();
+  await f.connect(q);
+  f.t(1000);
+  await q.ingest({ threadId: a, eventId: "1", text: "prior", attachments: [] });
+  f.t(1100);
+  const release = q.observe([{ threadId: a, eventId: "2" }]);
+  f.t(8999);
+  await q.flushDue();
+  expect(f.delivered).toHaveLength(0);
+  f.t(9000);
+  await q.flushDue();
+  expect(f.delivered.map((x) => x.events.map((e) => e.eventId))).toEqual([["1"]]);
+  release();
+  f.t(10000);
+  await q.ingest({ threadId: a, eventId: "3", text: "prior", attachments: [] });
+  f.t(10100);
+  const done = q.observe([
+    { threadId: a, eventId: "4", text: "/cancel" },
+    { threadId: a, eventId: "5", text: "later" },
+  ]);
+  f.t(12000);
+  await q.flushDue();
+  expect(f.delivered.map((x) => x.events.map((e) => e.eventId))).toEqual([["1"], ["3"]]);
+  done();
+  await q.stop();
+  f.close();
+});
+test("binding captured at admission including delayed page entries; old intents stay denied on replay after reopen", async () => {
+  const f = fixture();
+  let q = f.make();
+  await f.connect(q);
+  f.t(1000);
+  const page = q.observe([
+    { threadId: a, eventId: "media" },
+    { threadId: a, eventId: "queued", text: "old text" },
+    { threadId: a, eventId: "failed", text: "old blocked" },
+  ]);
+  await page.ready;
+  let release!: () => void, started!: () => void;
+  const held = new Promise<void>((r) => (release = r)),
+    entered = new Promise<void>((r) => (started = r));
+  const download = vi.fn(async () => {
+    started();
+    await held;
+    return Buffer.from("private");
+  });
+  const pending = q.ingest({
+    threadId: a,
+    eventId: "media",
+    text: "",
+    attachments: [{ type: "image", fetchData: download }],
+  });
+  await entered;
+  f.bind("v2");
+  release();
+  await expect(pending).resolves.toBe("ignored");
+  await expect(
+    q.ingest({ threadId: a, eventId: "queued", text: "old text", attachments: [] }),
+  ).resolves.toBe("ignored");
+  // The final page member was admitted but never processed before process shutdown.
+  page();
+  await q.stop();
+  f.reopen();
+  q = f.make();
+  await f.connect(q);
+  await expect(
+    q.ingest({ threadId: a, eventId: "failed", text: "old blocked", attachments: [] }),
+  ).resolves.toBe("ignored");
+  await expect(
+    q.ingest({
+      threadId: a,
+      eventId: "media",
+      text: "old data",
+      attachments: [{ type: "image", fetchData: download }],
+    }),
+  ).resolves.toBe("duplicate");
+  expect(download).toHaveBeenCalledTimes(1);
+  await expect(
+    q.ingest({ threadId: a, eventId: "new", text: "fresh v2", attachments: [] }),
+  ).resolves.toBe("committed");
+  f.t(3000);
+  await q.flushDue();
+  expect(f.delivered.map((x) => x.events.map((e) => e.eventId))).toEqual([["new"]]);
+  await q.stop();
+  f.close();
+});
+test("transient CDN failure retains old admission across restart, same revision retries normally", async () => {
+  const f = fixture();
+  let q = f.make();
+  await f.connect(q);
+  const load = vi.fn(async () => {
+    throw new WeixinMediaError("retryable", "download-failed");
+  });
+  await expect(
+    q.ingest({
+      threadId: a,
+      eventId: "blocked",
+      text: "",
+      attachments: [{ type: "image", fetchData: load }],
+    }),
+  ).rejects.toThrow();
+  await expect(
+    q.ingest({
+      threadId: a,
+      eventId: "retry",
+      text: "",
+      attachments: [{ type: "image", fetchData: load }],
+    }),
+  ).rejects.toThrow();
+  await q.stop();
+  f.reopen();
+  q = f.make();
+  await f.connect(q);
+  await expect(
+    q.ingest({ threadId: a, eventId: "retry", text: "same authorized retry", attachments: [] }),
+  ).resolves.toBe("committed");
+  f.bind("v2");
+  await expect(
+    q.ingest({
+      threadId: a,
+      eventId: "blocked",
+      text: "old revision",
+      attachments: [{ type: "image", fetchData: load }],
+    }),
+  ).resolves.toBe("ignored");
+  expect(load).toHaveBeenCalledTimes(2);
+  await q.stop();
+  f.close();
+});

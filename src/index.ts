@@ -34,6 +34,8 @@ export type { ImagePreprocessor } from "./image-preprocessor.js";
 
 export { WeixinBatchInbox } from "./batch.js";
 export type {
+  WeixinObservedEvent,
+  WeixinObservation,
   WeixinInboundBatch,
   WeixinBatchOptions,
   WeixinBatchBlobStore,

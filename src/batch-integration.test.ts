@@ -257,3 +257,76 @@ it("quarantines pending items when a restarted adapter narrows the owner, and ke
     db.close();
   }
 });
+
+it("observes a whole already-received poll page while a slow image is being persisted", async () => {
+  const db = new DatabaseSync(":memory:"),
+    state = createMemoryState(),
+    key = Buffer.alloc(16, 2),
+    cipher = encryptAesEcb(Buffer.from("image"), key);
+  let now = 1000,
+    page = 1;
+  let start!: () => void, release!: () => void;
+  const entered = new Promise<void>((r) => (start = r)),
+    hold = new Promise<void>((r) => (release = r));
+  const batches: WeixinInboundBatch[] = [];
+  const t = (s: string) => ({ type: 1, text_item: { text: s } }),
+    i = {
+      type: 2,
+      image_item: { media: { encrypt_query_param: "local", aes_key: key.toString("base64") } },
+    };
+  const raw = (id: string, item: unknown) => ({
+    message_id: id,
+    from_user_id: "peer",
+    to_user_id: "bot",
+    message_type: 1,
+    item_list: [item],
+  });
+  const getUpdates = async () => ({
+    get_updates_buf: "p" + page,
+    msgs: page === 1 ? [raw("1", t("one"))] : [raw("2", i), raw("3", t("three"))],
+  });
+  const inbox = new WeixinBatchInbox({
+    db,
+    accountId: "bot",
+    bindingFor: () => "v1",
+    clock: () => now,
+    receive: async (b) => {
+      batches.push(b);
+    },
+  });
+  const a = new WeixinAdapter({
+    accountId: "bot",
+    ownerId: "peer",
+    token: "fixture",
+    polling: { enabled: false },
+    mediaEnabled: true,
+    messageBatching: inbox,
+    protocolClient: { getUpdates } as unknown as WeixinProtocolClient,
+    fetchFn: async () => {
+      start();
+      await hold;
+      return new Response(new Uint8Array(cipher));
+    },
+  });
+  const chat = new Chat({ adapters: { weixin: a }, userName: "fixture", state, logger: "silent" });
+  await chat.initialize();
+  try {
+    await a.pollOnce();
+    now = 1100;
+    page = 2;
+    const next = a.pollOnce();
+    await entered;
+    now = 3600;
+    await inbox.flushDue();
+    expect(batches).toHaveLength(0);
+    release();
+    await next;
+    now = 6000;
+    await inbox.flushDue();
+    expect(batches.map((b) => b.events.map((e) => e.sourceId))).toEqual([["1", "2", "3"]]);
+  } finally {
+    release();
+    await a.disconnect();
+    db.close();
+  }
+});

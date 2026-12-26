@@ -44,6 +44,8 @@ export interface WeixinInboundBatch {
   threadId: string;
   /** Hash of credential + binding version; no credential value. */
   scope: string;
+  /** Host revision to compare atomically while recording its durable receipt. */
+  bindingVersion: string;
   events: WeixinBatchEvent[];
   text: string;
   command: boolean;
@@ -75,7 +77,7 @@ export interface WeixinBatchOptions {
   clock?: () => number;
 }
 interface BatchStart {
-  allowsThread?:(thread:string)=>boolean;
+  allowsThread?: (thread: string) => boolean;
   credentialScope: string;
   assertActive: () => Promise<void>;
   signal: AbortSignal;
@@ -111,6 +113,26 @@ type Group = {
   items: number;
   retry_at: number;
 };
+export interface WeixinObservedEvent {
+  threadId: string;
+  eventId: string;
+  text?: string;
+}
+/** Release the scheduling holds in finally; await ready before processing a poll page. */
+export type WeixinObservation = (() => void) & { ready: Promise<void> };
+interface Observation {
+  key: string;
+  threadId: string;
+  eventId: string;
+  at: number;
+  command: boolean;
+  holds: number;
+  scope: string | null | undefined;
+  promise: Promise<string | null>;
+  settled: boolean;
+}
+const maxObserved = 2048;
+class BindingChanged extends Error {}
 type EventRow = { seq: number; payload: string | null; source: string | null; group_id: string };
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const str = (value: unknown, length: number) =>
@@ -192,6 +214,8 @@ export class WeixinBatchInbox {
   private delivering?: Promise<void>;
   private ingestQueue: Promise<unknown> = Promise.resolve();
   private queued = 0;
+  private readonly observations = new Map<string, Observation>();
+  private readonly observing = new Set<Promise<unknown>>();
 
   constructor(private readonly options: WeixinBatchOptions) {
     if (!identifier(options.accountId)) throw new Error("Invalid batch account");
@@ -214,6 +238,9 @@ export class WeixinBatchInbox {
         seq INTEGER PRIMARY KEY AUTOINCREMENT,account TEXT NOT NULL,thread TEXT NOT NULL,
         event TEXT NOT NULL,source TEXT,scope TEXT NOT NULL,group_id TEXT NOT NULL,payload TEXT,
         UNIQUE(account,thread,event));
+      CREATE TABLE IF NOT EXISTS wx_batch_admissions(
+        account TEXT NOT NULL,thread TEXT NOT NULL,event TEXT NOT NULL,scope TEXT NOT NULL,
+        PRIMARY KEY(account,thread,event));
       CREATE INDEX IF NOT EXISTS wx_batch_event_group ON wx_batch_events(group_id,seq);
       CREATE INDEX IF NOT EXISTS wx_batch_event_source ON wx_batch_events(account,thread,scope,source);
       CREATE TABLE IF NOT EXISTS wx_batch_attachment_refs(
@@ -224,7 +251,7 @@ export class WeixinBatchInbox {
   }
 
   async start(lease: BatchStart): Promise<void> {
-    if (this.active || this.delivering || this.queued)
+    if (this.active || this.delivering || this.queued || this.observing.size)
       throw new Error("Weixin batch inbox already active");
     if (!identifier(lease.credentialScope)) throw new Error("Invalid batch credential scope");
     lease.signal.throwIfAborted();
@@ -241,7 +268,8 @@ export class WeixinBatchInbox {
     lease?.stop.abort();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
-    await Promise.allSettled([this.ingestQueue, this.delivering]);
+    await Promise.allSettled([this.ingestQueue, this.delivering, ...this.observing]);
+    this.observations.clear();
     if (this.active === lease) this.active = undefined;
   }
 
@@ -251,23 +279,177 @@ export class WeixinBatchInbox {
     const lease = this.active;
     if (!lease || lease.signal.aborted || this.delivering) return;
     // Pure local indexed lookup. No network lease renewal or empty UPDATE while idle.
-    const next = this.db
+    const groups = this.db
       .prepare(
-        `SELECT MIN(CASE WHEN g.state='open' THEN due_at ELSE retry_at END) AS at
-      FROM wx_batch_groups g WHERE g.account=? AND g.state IN ('open','sealed')
+        `SELECT g.* FROM wx_batch_groups g WHERE g.account=? AND g.state IN ('open','sealed')
         AND NOT EXISTS(SELECT 1 FROM wx_batch_groups p WHERE p.account=g.account AND p.thread=g.thread
           AND p.seq<g.seq AND p.state IN ('open','sealed'))`,
       )
-      .get(this.accountId) as { at: number | null };
-    if (next.at === null) return;
+      .all(this.accountId) as unknown as Group[];
+    if (!groups.length) return;
+    const next = Math.min(
+      ...groups.map((g) => (g.state === "open" ? this.groupDeadline(g) : g.retry_at)),
+    );
     this.timer = setTimeout(
       () => {
         this.timer = undefined;
         void this.flushDue().catch(() => {});
       },
-      Math.max(minDelay, Math.min(120000, next.at - this.clock())),
+      Math.max(minDelay, Math.min(120000, next - this.clock())),
     );
     this.timer.unref();
+  }
+
+  /**
+   * Reserve valid poll-page identities synchronously at arrival, before any media
+   * fetch. No text/media is retained, only timing, command boundary and the
+   * initially authorized scope. Release in finally; this never ACKs a message.
+   */
+  observe(events: readonly WeixinObservedEvent[]): WeixinObservation {
+    const lease = this.active;
+    if (!lease || lease.signal.aborted) throw new Error("Weixin batch inbox inactive");
+    if (events.length > maxObserved) throw new Error("Weixin batch observation limit");
+    const at = this.clock();
+    if (!Number.isSafeInteger(at) || at < 0) throw new Error("Invalid batch clock");
+    const inputs = events
+      .map((e) => {
+        if (!identifier(e.eventId) || decodeThreadId(e.threadId).accountId !== this.accountId)
+          throw new Error("Invalid Weixin observed identity");
+        return {
+          threadId: e.threadId,
+          eventId: e.eventId,
+          key: JSON.stringify([e.threadId, e.eventId]),
+          command: this.isCommand(e.text ?? ""),
+        };
+      })
+      .filter((e) => !this.seen(e.threadId, e.eventId));
+    if (
+      this.observations.size +
+        new Set(inputs.filter((e) => !this.observations.has(e.key)).map((e) => e.key)).size >
+      maxObserved
+    )
+      throw new Error("Weixin batch observation limit");
+    const scopes = new Map<string, Promise<string | null>>();
+    const held: Observation[] = [];
+    for (const e of inputs) {
+      let entry = this.observations.get(e.key);
+      if (!entry) {
+        let snapshot = scopes.get(e.threadId);
+        if (!snapshot) {
+          snapshot = this.scope(e.threadId);
+          scopes.set(e.threadId, snapshot);
+        }
+        const obs: Observation = {
+          key: e.key,
+          threadId: e.threadId,
+          eventId: e.eventId,
+          at,
+          command: e.command,
+          holds: 0,
+          scope: undefined,
+          settled: false,
+          promise: Promise.resolve(null),
+        };
+        const promise = snapshot
+          .then((scope) => {
+            // An admission ledger pins observed-but-not-ACKed events across poll failure,
+            // retry or restart. It contains no bytes, text, or transport capabilities.
+            lease.signal.throwIfAborted();
+            const pinned = this.tx(() => {
+              if (this.seen(e.threadId, e.eventId)) return scope;
+              const old = this.db
+                .prepare(
+                  "SELECT scope FROM wx_batch_admissions WHERE account=? AND thread=? AND event=?",
+                )
+                .get(this.accountId, e.threadId, e.eventId) as { scope: string } | undefined;
+              if (old) return old.scope === "denied" ? null : old.scope;
+              const n = this.db
+                .prepare("SELECT COUNT(*) AS n FROM wx_batch_admissions WHERE account=?")
+                .get(this.accountId) as { n: number };
+              if (n.n >= maxObserved) throw new Error("Weixin batch admission backpressure");
+              this.db
+                .prepare("INSERT INTO wx_batch_admissions(account,thread,event,scope)VALUES(?,?,?,?)")
+                .run(this.accountId, e.threadId, e.eventId, scope ?? "denied");
+              return scope;
+            });
+            obs.scope = pinned;
+            return pinned;
+          })
+          .finally(() => {
+            obs.settled = true;
+            this.observing.delete(promise);
+            if (!obs.holds && this.observations.get(obs.key) === obs) this.observations.delete(obs.key);
+            this.schedule();
+          });
+        obs.promise = promise;
+        this.observing.add(promise);
+        void promise.catch(() => {});
+        this.observations.set(e.key, obs);
+        entry = obs;
+      }
+      entry.holds++;
+      held.push(entry);
+    }
+    this.schedule();
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      for (const obs of held) {
+        obs.holds--;
+        if (!obs.holds && obs.settled && this.observations.get(obs.key) === obs)
+          this.observations.delete(obs.key);
+      }
+      this.schedule();
+    };
+    const ready = Promise.all(held.map((obs) => obs.promise)).then(() => {});
+    void ready.catch(() => {});
+    return Object.assign(release, { ready });
+  }
+
+  private isCommand(text: string): boolean {
+    return this.options.isCommand?.(text) ?? /^\s*\/\S/.test(text);
+  }
+
+  /** A relevant in-flight arrival blocks only its own group, and never past
+   * firstAt+maxWait. A command is a barrier, not a reason to delay prior text. */
+  private groupDeadline(g: Group): number {
+    const hard = g.first_at + this.maxWaitMs;
+    const pending = [...this.observations.values()].filter(
+      (e) =>
+        e.holds > 0 &&
+        e.threadId === g.thread &&
+        e.at >= g.first_at &&
+        (e.scope === undefined || e.scope === g.scope),
+    );
+    pending.sort((a, b) => a.at - b.at); // stable arrival order within each poll page
+    for (const arrival of pending) {
+      if (arrival.at > g.due_at || arrival.at >= hard || arrival.command) break;
+      return hard;
+    }
+    return g.due_at;
+  }
+
+  private forgetAdmission(threadId: string, eventId: string) {
+    this.db
+      .prepare("DELETE FROM wx_batch_admissions WHERE account=? AND thread=? AND event=?")
+      .run(this.accountId, threadId, eventId);
+  }
+
+  private deny(threadId: string, eventId: string): "duplicate" | "ignored" {
+    return this.tx(() => {
+      if (this.seen(threadId, eventId)) {
+        this.forgetAdmission(threadId, eventId);
+        return "duplicate";
+      }
+      this.db
+        .prepare(
+          "INSERT INTO wx_batch_events(account,thread,event,source,scope,group_id,payload) VALUES(?,?,?,?,?,?,NULL)",
+        )
+        .run(this.accountId, threadId, eventId, null, "denied", "");
+      this.forgetAdmission(threadId, eventId);
+      return "ignored";
+    });
   }
 
   /** Current permission scope, not an authentication token. */
@@ -296,18 +478,29 @@ export class WeixinBatchInbox {
   }
 
   private async scope(thread: string): Promise<string | null> {
+    return (await this.bindingSnapshot(thread))?.scope ?? null;
+  }
+
+  private async bindingSnapshot(
+    thread: string,
+  ): Promise<{ scope: string; bindingVersion: string } | null> {
     if (decodeThreadId(thread).accountId !== this.accountId)
       throw new Error("Weixin batch account mismatch");
     // Snapshot the host binding at API invocation, not the next task on the send queue.
-    const lease=this.active;
-    if(!lease || lease.signal.aborted)throw new Error("Weixin batch inbox inactive");
-    if(lease.allowsThread && !lease.allowsThread(thread))return null;
+    const lease = this.active;
+    if (!lease || lease.signal.aborted) throw new Error("Weixin batch inbox inactive");
+    if (lease.allowsThread && !lease.allowsThread(thread)) return null;
     const binding = await this.options.bindingFor(thread);
     await this.guard();
     if (this.active !== lease) throw new Error("Weixin batch lease changed");
     if (binding === null) return null;
     if (!identifier(binding)) throw new Error("Invalid Weixin binding version");
-    return hash(JSON.stringify(["wx-batch-v1", this.accountId, thread, lease.credentialScope, binding]));
+    return {
+      scope: hash(
+        JSON.stringify(["wx-batch-v1", this.accountId, thread, lease.credentialScope, binding]),
+      ),
+      bindingVersion: binding,
+    };
   }
 
   private tx<T>(f: () => T): T {
@@ -332,13 +525,35 @@ export class WeixinBatchInbox {
 
   ingest(input: WeixinBatchInput): Promise<"committed" | "duplicate" | "ignored"> {
     if (this.queued >= 16) return Promise.reject(new Error("Weixin batch backpressure"));
+    let release: () => void;
+    let observation: Observation | undefined;
+    let admitted: Promise<string | null>;
+    try {
+      release = this.observe([{ threadId: input.threadId, eventId: input.eventId, text: input.text }]);
+      observation = this.observations.get(JSON.stringify([input.threadId, input.eventId]));
+      admitted = observation?.promise ?? this.scope(input.threadId);
+      void admitted.catch(() => {});
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const at = observation?.at ?? this.clock();
     this.queued++;
     const result = this.ingestQueue
-      .then(() => this.ingestOne(input))
+      .then(async () => {
+        try {
+          return await this.ingestOne(input, await admitted, at);
+        } catch (error) {
+          if (!(error instanceof BindingChanged)) throw error;
+          await this.guard();
+          return this.deny(input.threadId, input.eventId);
+        }
+      })
       .then((value) => {
-        this.schedule();
+        if (observation && this.observations.get(observation.key) === observation)
+          this.observations.delete(observation.key);
         return value;
-      });
+      })
+      .finally(release);
     this.ingestQueue = result
       .catch(() => {})
       .finally(() => {
@@ -347,34 +562,27 @@ export class WeixinBatchInbox {
     return result;
   }
 
-  private async ingestOne(input: WeixinBatchInput): Promise<"committed" | "duplicate" | "ignored"> {
+  private async ingestOne(
+    input: WeixinBatchInput,
+    admittedScope: string | null,
+    now: number,
+  ): Promise<"committed" | "duplicate" | "ignored"> {
     const { threadId, eventId } = input;
     if (!identifier(eventId)) throw new Error("Invalid Weixin event identity");
-    const scope = await this.scope(threadId);
+    const currentScope = await this.scope(threadId);
+    const scope = admittedScope === currentScope ? admittedScope : null;
     // Global within account/DM even across binding revisions. Never redeliver an old
     // raw event to a newly authorized agent (tombstones survive payload purging).
     if (this.seen(threadId, eventId)) {
       if (scope && input.prepareContext && (await this.eventScope(threadId, eventId)) === scope) {
         await input.prepareContext(scope);
         if ((await this.scope(threadId)) !== scope)
-          throw new Error("Weixin binding changed during receive");
+          throw new BindingChanged("Weixin binding changed during receive");
       }
       return "duplicate";
     }
-    if (!scope) {
-      // Keep only a replay tombstone, never the body nor media of unauthorized inputs.
-      return this.tx(() => {
-        if (this.seen(threadId, eventId)) return "duplicate";
-        this.db
-          .prepare(
-            "INSERT INTO wx_batch_events(account,thread,event,source,scope,group_id,payload) VALUES(?,?,?,?,?,?,NULL)",
-          )
-          .run(this.accountId, threadId, eventId, null, "denied", "");
-        return "ignored";
-      });
-    }
+    if (!scope) return this.deny(threadId, eventId);
     this.checkCapacity();
-    const now = this.clock();
     if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid batch clock");
     const event: WeixinBatchEvent = {
       eventId,
@@ -400,7 +608,7 @@ export class WeixinBatchInbox {
       if (input.attachments.length + failureCount > maxItems) event.issue = "attachment-count-limit";
       for (const [index, original] of input.attachments.slice(0, maxItems).entries()) {
         if ((await this.scope(threadId)) !== scope)
-          throw new Error("Weixin binding changed during receive");
+          throw new BindingChanged("Weixin binding changed during receive");
         let a = original;
         const meta: WeixinStoredAttachment = {
           index,
@@ -412,7 +620,7 @@ export class WeixinBatchInbox {
         try {
           if (input.prepareAttachment) a = await input.prepareAttachment(a);
           if ((await this.scope(threadId)) !== scope)
-            throw new Error("Weixin binding changed during receive");
+            throw new BindingChanged("Weixin binding changed during receive");
           meta.name = safeFilename(a.name);
           meta.type = cleanKind(a.type);
           meta.mimeType = cleanMime(a.mimeType);
@@ -433,7 +641,7 @@ export class WeixinBatchInbox {
                 : Buffer.from(raw as Uint8Array);
           if (data.length !== len) throw new WeixinMediaError("permanent", "attachment-limit");
           if ((await this.scope(threadId)) !== scope)
-            throw new Error("Weixin binding changed during receive");
+            throw new BindingChanged("Weixin binding changed during receive");
           const ref = hash(JSON.stringify([scope, eventId, index])),
             digest = hash(data);
           bytes += len;
@@ -465,7 +673,7 @@ export class WeixinBatchInbox {
         const source = await this.resolveReference(threadId, quote.sourceId);
         if (!source || !source.text || source.issue) continue;
         if ((await this.scope(threadId)) !== scope)
-          throw new Error("Weixin binding changed during receive");
+          throw new BindingChanged("Weixin binding changed during receive");
         if (quote.partial) {
           const result = resolvePartialQuote(source.text, quote.partial);
           if (result.resolved !== null) quote.text = result.resolved.slice(0, 8000);
@@ -501,14 +709,16 @@ export class WeixinBatchInbox {
       }
       if (!event.text.trim() && !event.attachments.length) event.issue ??= "empty-event";
     }
-    if ((await this.scope(threadId)) !== scope) throw new Error("Weixin binding changed during receive");
+    if ((await this.scope(threadId)) !== scope)
+      throw new BindingChanged("Weixin binding changed during receive");
     // Save scoped reply context BEFORE event transaction so a restart or immediate
     // command delivery cannot observe a durable event whose reply context is absent.
     if (input.prepareContext) await input.prepareContext(scope);
-    if ((await this.scope(threadId)) !== scope) throw new Error("Weixin binding changed during receive");
+    if ((await this.scope(threadId)) !== scope)
+      throw new BindingChanged("Weixin binding changed during receive");
     const payload = JSON.stringify(event);
     const durableBytes = bytes + Buffer.byteLength(payload);
-    const command = this.options.isCommand?.(event.text) ?? /^\s*\/\S/.test(event.text);
+    const command = this.isCommand(typeof input.text === "string" ? input.text : "");
     return this.tx(() => {
       if (this.seen(threadId, eventId)) return "duplicate";
       this.checkCapacity(durableBytes);
@@ -524,7 +734,8 @@ export class WeixinBatchInbox {
         group &&
         (command ||
           group.scope !== scope ||
-          group.due_at <= now ||
+          group.due_at < now ||
+          group.first_at + this.maxWaitMs <= now ||
           group.bytes + durableBytes > maxEventBytes ||
           group.chars + chars > maxText ||
           group.items + items > maxItems)
@@ -575,6 +786,7 @@ export class WeixinBatchInbox {
           "INSERT INTO wx_batch_events(account,thread,event,source,scope,group_id,payload) VALUES(?,?,?,?,?,?,?)",
         )
         .run(this.accountId, threadId, eventId, event.sourceId ?? null, scope, id, payload);
+      this.forgetAdmission(threadId, eventId);
       return "committed";
     });
   }
@@ -609,23 +821,24 @@ export class WeixinBatchInbox {
 
   private async deliver(): Promise<void> {
     const now = this.clock();
-    if (
-      !this.db
-        .prepare(
-          "SELECT 1 FROM wx_batch_groups WHERE account=? AND ((state='open' AND due_at<=?) OR (state='sealed' AND retry_at<=?)) LIMIT 1",
-        )
-        .get(this.accountId, now, now)
-    )
-      return;
+    const ready = () =>
+      (
+        this.db
+          .prepare(
+            "SELECT * FROM wx_batch_groups WHERE account=? AND ((state='open' AND due_at<=?) OR (state='sealed' AND retry_at<=?))",
+          )
+          .all(this.accountId, now, now) as unknown as Group[]
+      ).filter((g) => g.state === "sealed" || this.groupDeadline(g) <= now);
+    if (!ready().length) return;
     const lease = await this.guard();
     // Seal before exposing. A later arrival cannot append to a callback that may already
     // have committed. Process oldest outstanding group per DM, but don't block other DMs.
     const candidates = this.tx(() => {
-      this.db
-        .prepare(
-          "UPDATE wx_batch_groups SET state='sealed' WHERE account=? AND state='open' AND due_at<=?",
-        )
-        .run(this.accountId, now);
+      for (const g of ready())
+        if (g.state === "open")
+          this.db
+            .prepare("UPDATE wx_batch_groups SET state='sealed' WHERE id=? AND state='open'")
+            .run(g.id);
       return this.db
         .prepare(
           "SELECT * FROM wx_batch_groups WHERE account=? AND state='sealed' AND retry_at<=? ORDER BY seq LIMIT 128",
@@ -655,13 +868,15 @@ export class WeixinBatchInbox {
         .all(g.id) as unknown as EventRow[];
       const events = rows.map((row) => JSON.parse(row.payload!) as WeixinBatchEvent);
       await this.guard();
-      if ((await this.scope(g.thread)) !== g.scope) continue;
+      const authorization = await this.bindingSnapshot(g.thread);
+      if (!authorization || authorization.scope !== g.scope) continue;
       try {
         await this.options.receive({
           id: g.id,
           accountId: this.accountId,
           threadId: g.thread,
           scope: g.scope,
+          bindingVersion: authorization.bindingVersion,
           events,
           text: events
             .map((e) => e.text)
