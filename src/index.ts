@@ -23,4 +23,5 @@ export { WeixinLoginError } from "./login.js";
 export { WeixinMediaError } from "./media.js";
 
 export { WeixinOrderedError, splitReadableText } from "./ordered.js";
-export type { OrderedOptions, OrderedReceipt, SendPartReceipt, SendPartStatus } from "./ordered.js";
+export type { OrderedInputPart, OrderedOptions, OrderedReceipt, SendPartReceipt, SendPartStatus } from "./ordered.js";
+export type { ImagePreprocessor } from "./image-preprocessor.js";

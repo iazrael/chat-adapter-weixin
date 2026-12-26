@@ -1,4 +1,4 @@
-import { freezePlan, hash, WeixinOrderedError, type OrderedReceipt } from "./ordered.js";
+import { freezePlan, freezeOrderedParts, hash, WeixinOrderedError, type OrderedReceipt, type OrderedInputPart } from "./ordered.js";
 import crypto from "node:crypto";
 import { extractFiles, extractPostableAttachments, ValidationError } from "@chat-adapter/shared";
 import type {
@@ -74,6 +74,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
   private readonly fetchFn: WeixinFetch;
   private loadingAttachment = false;
   private mediaSendPending = false;
+  private orderedPending = 0;
   private readonly converter = new WeixinFormatConverter();
   private readonly protocol: WeixinProtocolClient;
 
@@ -123,6 +124,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         chat.getState(),
         this.config.accountId,
         crypto.createHash("sha256").update(this.config.token).digest("hex"),
+        hash(JSON.stringify([this.config.token,this.config.ownerId??null,this.config.baseUrl,this.config.cdnBaseUrl,this.config.orderedSending?.bindingVersion??null])),
       );
       this.lease = await this.state.acquirePollLock();
       if (!this.lease)
@@ -336,40 +338,50 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     this.assertInitialized();
     const peer=this.assertThread(threadId);
     if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Invalid send ID");
-    const kinds=await this.state!.planKinds(peer,sendId);
+    await this.assertSessionActive();
+    return this.readOrderedReceipt(this.state!,threadId,peer,sendId);
+  }
+
+  private async readOrderedReceipt(state:WeixinRuntimeState,threadId:string,peer:string,sendId:string):Promise<OrderedReceipt|null>{
+    const kinds=await state.planKinds(peer,sendId);
     if (!kinds) return null;
     const parts=await Promise.all(kinds.map(async(kind,index)=>{
       const clientId=this.orderedId(threadId,sendId,index);
-      const receipt=await this.state!.partReceipt(clientId);
+      const receipt=await state.partReceipt(clientId);
       return {index,clientId,kind,status:receipt?.status ?? "not-attempted" as const,messageId:receipt?.messageId};
     }));
     return {sendId,threadId,parts};
   }
 
   /** The host supplies its durable outbox ID. A whole plan is executed in one send-queue slot. */
-  async postOrdered(threadId:string,message:AdapterPostableMessage,{sendId}:{sendId:string}):Promise<OrderedReceipt> {
+  async postOrdered(threadId:string,message:AdapterPostableMessage|readonly OrderedInputPart[],{sendId}:{sendId:string}):Promise<OrderedReceipt> {
     this.assertInitialized();
     const peer=this.assertThread(threadId);
     if (!this.config.orderedSending || !/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Ordered sending disabled or invalid send ID");
     // Bound copied media and waiting work: at most one prepared plan per adapter.
-    if (this.mediaSendPending) throw new ValidationError("weixin","Another media send is pending");
-    this.mediaSendPending=true;
+    if (this.orderedPending>=8) throw new ValidationError("weixin","Ordered send queue is full");
+    this.orderedPending++;
     const run=this.sendQueue.then(async()=>{
       this.assertInitialized();
       await this.assertSessionActive();
-      const text=this.converter.renderPostable(message);
-      const source=typeof message==="object" && "markdown" in message ? message.markdown : text;
-      const files=[...extractFiles(message),...extractPostableAttachments(message)];
-      const parts=await freezePlan(text,source,files,this.config.orderedSending!,!!this.config.mediaEnabled);
       const state=this.state!;
       const context=await state.getContextToken(peer);
       if(!context) throw new ValidationError("weixin","No valid conversation context");
-      await state.openPlan(peer,sendId,hash(JSON.stringify(parts.map(p=>[p.kind,p.digest]))),parts.map(p=>p.kind));
+      const parts=await (Array.isArray(message)
+        ?freezeOrderedParts(message,this.config.orderedSending!,!!this.config.mediaEnabled,this.abortController!.signal)
+        :(()=>{
+          const sdkMessage=message as AdapterPostableMessage;
+          const text=this.converter.renderPostable(sdkMessage);
+          const source=typeof sdkMessage==="object"&&"markdown" in sdkMessage?sdkMessage.markdown:text;
+          return freezePlan(text,source,[...extractFiles(sdkMessage),...extractPostableAttachments(sdkMessage)],this.config.orderedSending!,!!this.config.mediaEnabled,this.abortController!.signal);
+        })());
+      await this.assertSessionActive();
+      await state.openPlan(peer,sendId,hash(JSON.stringify(["ordered-v1",this.config.orderedSending?.longTextFileThreshold??null,!!this.config.orderedSending?.imagePreprocessor,parts.map(p=>[p.kind,p.digest])])),parts.map(p=>p.kind));
       for(const [index,p] of parts.entries()) {
         const clientId=this.orderedId(threadId,sendId,index);
         const prior=await state.partReceipt(clientId);
         if(prior?.status==="accepted") continue;
-        if(prior) throw new WeixinOrderedError((await this.getOrderedReceipt(threadId,sendId))!);
+        if(prior) throw new WeixinOrderedError((await this.readOrderedReceipt(state,threadId,peer,sendId))!);
         try {
           await this.assertSessionActive();
           let item:MessageItem;
@@ -385,11 +397,11 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         } catch(error) {
           if(error instanceof WeixinSendError && error.outcome==="rejected") await state.finishPart(clientId,"rejected");
           if (error instanceof WeixinProtocolError && (error.errcode===-14 || error.ret===-14)) await this.pauseSession();
-          throw new WeixinOrderedError((await this.getOrderedReceipt(threadId,sendId))!);
+          throw new WeixinOrderedError((await this.readOrderedReceipt(state,threadId,peer,sendId))!);
         }
       }
-      return (await this.getOrderedReceipt(threadId,sendId))!;
-    }).finally(()=>{this.mediaSendPending=false;});
+      return (await this.readOrderedReceipt(state,threadId,peer,sendId))!;
+    }).finally(()=>{this.orderedPending--;});
     this.sendQueue=run.catch(()=>undefined);
     return run;
   }

@@ -127,4 +127,44 @@ Use a durable Chat SDK StateAdapter supporting atomic setIfNotExists. Parent
 fingerprints and child receipt keys have no automatic expiry, and contain no
 message body or binary payload. A memory StateAdapter loses receipts on restart.
 The host must manage private storage and retention; removing a receipt removes
-its duplicate guard. Maximum 10 user attachments, 8 MiB/file and 32 MiB/plan.
+its duplicate guard. Maximum 8 attachments, 8 MiB/file and 32 MiB/plan.
+
+Explicit interleaving, unlike the SDK's fixed text/files/attachments sequence:
+
+```ts
+await adapter.postOrdered(threadId, [
+  {text:"First"},
+  {file:{filename:"photo.png",mimeType:"image/png",data:imageBuffer}},
+  {text:"After the image"},
+  {file:{filename:"report.pdf",mimeType:"application/pdf",data:pdfBuffer}},
+], {sendId: durableOutboxId});
+```
+
+All parts are frozen and validated **before** the first platform send. Up to
+eight whole plans can wait for the single queue; only one plan is prepared at
+a time. Keep submitted input immutable until its Promise completes. The
+adapter uses local bytes only, with at most 8 attachments (including any
+generated Markdown file), 8 MiB per output file, 32 MiB per output plan,
+400,000 UTF-16 units and 100 text segments (each ≤4,000 units).
+Optional `orderedSending.imagePreprocessor` is a trusted local callback for
+PNG/JPEG/WebP that receives an AbortSignal, never a URL. The adapter validates
+container headers and limits input to 16 MiB/16 MP, verifies output dimensions
+and 8 MiB size, and times out after 5 seconds; animated PNG/WebP conversion
+is rejected. Host plugins must themselves use an abortable worker for CPU-heavy
+processing and remain occupied until actually finished. Other image formats
+remain unchanged. Output must be deterministic for crash recovery.
+
+Use `orderedSending.bindingVersion` as an opaque host generation and advance it
+on rebinding even when the token is unchanged. Changed token, owner, endpoint
+or generation prevents old receipt reuse. Legacy send IDs and ordered IDs
+share a durable conflict guard: never reuse an ID across these APIs.
+Pre-0.3 legacy IDs with surviving historical records but no durable guard
+are rejected conservatively (an expired child could already have been accepted);
+reconcile manually instead of resending them. The 0.3 state uses nonexpiring
+send guards and claims (including legacy sends); a durable host must provide
+capacity/retention controls and never erase uncertain or retryable IDs. A
+historical ID whose old 30-day records were already lost cannot be inferred by
+the adapter; the host must never restore those IDs as new outbox work.
+`examples/ordered-restart.mjs` exercises the packaged API with reopened SQLite
+and synthetic iLink responses; its in-process lease is not a multi-process
+production StateAdapter.

@@ -22,7 +22,8 @@
     "THIRD_PARTY_NOTICES.md",
     "LICENSE.tencent",
     "examples",
-    "docs/设计/微信适配器.md"
+    "docs/设计/微信适配器.md",
+    "docs/设计/增强版收发与持久合并.md"
   ],
   "scripts": {
     "build": "tsup",
