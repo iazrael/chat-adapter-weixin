@@ -103,3 +103,28 @@ node examples/live-smoke.mjs --live
 ```
 
 默认命令仅执行合成数据测试，不联网。只有显式 `--live`、本地交互终端才允许联网扫码；如需 PIN，可加 `--verify-pin`。仅本次进程内保存凭证，账号返回的本人身份缺失则拒绝连接。扫码后按照终端显示发送随机挑战词，手机应仅收到固定测试回复。发送后缀 `-slow` 的挑战词，等待 30 秒确认长任务回复；短暂断网恢复后观察连接状态，再发挑战词验证重连。按 Ctrl+C 停止轮询；重新运行需重新授权，不在磁盘存 token。媒体关闭，不调用 Agent、不回显消息正文、不回复其他联系人，也不会自动重发结果不明的回复。退出前请在微信侧管理或撤销测试授权。该示例为手工验收入口，默认离线测试通过不代表真机验证通过。
+
+### Ordered posts (0.3+, opt-in)
+Set `orderedSending: {}` and `mediaEnabled: true` to enable a Chat SDK
+`thread.post({markdown, files})` as separate, ordered Weixin messages (text
+segments, then files, then SDK attachments). This does not create one native
+bubble. Optional `longTextFileThreshold` sends the original Markdown as
+`message.md` before attachments; with media disabled long text remains text.
+
+For durable outboxes use `adapter.postOrdered(threadId, message, {sendId: outboxId})`.
+SDK-generated IDs are convenient for one-off posts, **not** stable across calls.
+`adapter.getOrderedReceipt(threadId, outboxId)` returns per-child client IDs,
+platform IDs (when supplied) and accepted/rejected/uncertain/not-attempted.
+The returned SDK message ID represents the last accepted child, not a combined
+Weixin message. Resuming with the same ID requires identical content and ordering.
+Accepted children skip; rejection or uncertain outcome blocks continuation. Do
+not retry the whole batch under a different ID. An upload failure prior to a
+Weixin send leaves that child not-attempted. A crash after reserving a child is
+conservatively uncertain. Manual reconciliation is required before any alternate
+delivery; iLink does not promise client-side exactly-once delivery.
+
+Use a durable Chat SDK StateAdapter supporting atomic setIfNotExists. Parent
+fingerprints and child receipt keys have no automatic expiry, and contain no
+message body or binary payload. A memory StateAdapter loses receipts on restart.
+The host must manage private storage and retention; removing a receipt removes
+its duplicate guard. Maximum 10 user attachments, 8 MiB/file and 32 MiB/plan.

@@ -10,6 +10,8 @@ export const ADAPTER_NAME = "weixin";
 export interface WeixinAdapterConfig {
   /** Explicit opt-in; default remains text only. */
   mediaEnabled?: boolean;
+  /** Opt in to ordered multi-message posting. Use postOrdered and a stable ID for durable retries. */
+  orderedSending?: import("./ordered.js").OrderedOptions;
   ownerId?: string;
   durableInbound?: WeixinDurableInbound;
   onConnectionState?: (state: WeixinConnectionState) => void;
@@ -36,6 +38,8 @@ export interface WeixinPollingConfig {
 export interface ResolvedWeixinAdapterConfig {
   /** Explicit opt-in; default remains text only. */
   mediaEnabled?: boolean;
+  /** Opt in to ordered multi-message posting. Use postOrdered and a stable ID for durable retries. */
+  orderedSending?: import("./ordered.js").OrderedOptions;
   ownerId?: string;
   durableInbound?: WeixinDurableInbound;
   onConnectionState?: (state: WeixinConnectionState) => void;

@@ -1,6 +1,6 @@
 {
   "name": "@azrael/chat-adapter-weixin",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Weixin iLink bot adapter for Chat SDK",
   "type": "module",
   "main": "./dist/index.js",

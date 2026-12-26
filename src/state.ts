@@ -78,6 +78,25 @@ export class WeixinRuntimeState {
     return (await this.state.get<string>(key)) === digest;
   }
 
+  async openPlan(user: string, id: string, fingerprint: string, kinds: string[]): Promise<void> {
+    const key = this.key("ordered-plan", user, id);
+    if (await this.state.setIfNotExists(key, {fingerprint,kinds})) return;
+    const prev = await this.state.get<{fingerprint:string}>(key);
+    if (prev?.fingerprint !== fingerprint) throw new Error("Ordered send ID reused with different content");
+  }
+  async planKinds(user: string, id: string) {
+    return (await this.state.get<{kinds:import("./ordered.js").SendPartReceipt["kind"][]}>(this.key("ordered-plan",user,id)))?.kinds;
+  }
+  async partReceipt(id: string) {
+    return this.state.get<{status:"uncertain"|"rejected"|"accepted";messageId?:string}>(this.key("ordered-part",id));
+  }
+  async claimPart(id: string) {
+    return this.state.setIfNotExists(this.key("ordered-part",id), {status:"uncertain"});
+  }
+  async finishPart(id: string, status:"accepted"|"rejected", messageId?:string) {
+    await this.state.set(this.key("ordered-part",id), {status,messageId});
+  }
+
   async acquirePollLock(): Promise<Lock | null> {
     return this.state.acquireLock(this.key("poll-lock"), 180_000);
   }

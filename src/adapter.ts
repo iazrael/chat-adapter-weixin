@@ -1,3 +1,4 @@
+import { freezePlan, hash, WeixinOrderedError, type OrderedReceipt } from "./ordered.js";
 import crypto from "node:crypto";
 import { extractFiles, extractPostableAttachments, ValidationError } from "@chat-adapter/shared";
 import type {
@@ -310,6 +311,11 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     threadId: string,
     message: AdapterPostableMessage,
   ): Promise<RawMessage<WeixinMessage>> {
+    if (this.config.orderedSending) {
+      const r = await this.postOrdered(threadId, message, {sendId:createClientId()});
+      const last = r.parts[r.parts.length-1];
+      return {id:last.messageId ?? last.clientId,threadId,raw:{client_id:last.clientId,message_id:last.messageId,message_type:MessageType.BOT}};
+    }
     const files = extractFiles(message);
     const attachments = extractPostableAttachments(message);
     if (files.length || attachments.length) {
@@ -320,6 +326,72 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       return this.postMedia(threadId, files[0] ?? attachments[0]);
     }
     return this.postText(threadId, this.converter.renderPostable(message));
+  }
+
+  private orderedId(threadId:string,sendId:string,index:number) {
+    return "wxo-"+hash(JSON.stringify([this.config.accountId,threadId,sendId,index]));
+  }
+
+  async getOrderedReceipt(threadId:string,sendId:string):Promise<OrderedReceipt | null> {
+    this.assertInitialized();
+    const peer=this.assertThread(threadId);
+    if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Invalid send ID");
+    const kinds=await this.state!.planKinds(peer,sendId);
+    if (!kinds) return null;
+    const parts=await Promise.all(kinds.map(async(kind,index)=>{
+      const clientId=this.orderedId(threadId,sendId,index);
+      const receipt=await this.state!.partReceipt(clientId);
+      return {index,clientId,kind,status:receipt?.status ?? "not-attempted" as const,messageId:receipt?.messageId};
+    }));
+    return {sendId,threadId,parts};
+  }
+
+  /** The host supplies its durable outbox ID. A whole plan is executed in one send-queue slot. */
+  async postOrdered(threadId:string,message:AdapterPostableMessage,{sendId}:{sendId:string}):Promise<OrderedReceipt> {
+    this.assertInitialized();
+    const peer=this.assertThread(threadId);
+    if (!this.config.orderedSending || !/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Ordered sending disabled or invalid send ID");
+    // Bound copied media and waiting work: at most one prepared plan per adapter.
+    if (this.mediaSendPending) throw new ValidationError("weixin","Another media send is pending");
+    this.mediaSendPending=true;
+    const run=this.sendQueue.then(async()=>{
+      this.assertInitialized();
+      await this.assertSessionActive();
+      const text=this.converter.renderPostable(message);
+      const source=typeof message==="object" && "markdown" in message ? message.markdown : text;
+      const files=[...extractFiles(message),...extractPostableAttachments(message)];
+      const parts=await freezePlan(text,source,files,this.config.orderedSending!,!!this.config.mediaEnabled);
+      const state=this.state!;
+      const context=await state.getContextToken(peer);
+      if(!context) throw new ValidationError("weixin","No valid conversation context");
+      await state.openPlan(peer,sendId,hash(JSON.stringify(parts.map(p=>[p.kind,p.digest]))),parts.map(p=>p.kind));
+      for(const [index,p] of parts.entries()) {
+        const clientId=this.orderedId(threadId,sendId,index);
+        const prior=await state.partReceipt(clientId);
+        if(prior?.status==="accepted") continue;
+        if(prior) throw new WeixinOrderedError((await this.getOrderedReceipt(threadId,sendId))!);
+        try {
+          await this.assertSessionActive();
+          let item:MessageItem;
+          if (p.kind==="text") item={type:MessageItemType.TEXT,text_item:{text:p.text}};
+          else {
+            const upload=await uploadBufferToWeixin({protocol:this.protocol,fetchFn:this.fetchFn,cdnBaseUrl:this.config.cdnBaseUrl,toUserId:peer,buffer:p.bytes,mediaType:p.mediaType,signal:this.abortController!.signal});
+            item=uploadedToMessageItem({uploaded:upload,kind:p.kind,fileName:p.name});
+          }
+          await this.assertSessionActive();
+          if(!await state.claimPart(clientId)) throw new Error("Ordered part already claimed");
+          const raw=await this.sendItems(peer,[item],context,clientId,sendId,index,p.digest);
+          await state.finishPart(clientId,"accepted",raw.message_id==null?undefined:String(raw.message_id));
+        } catch(error) {
+          if(error instanceof WeixinSendError && error.outcome==="rejected") await state.finishPart(clientId,"rejected");
+          if (error instanceof WeixinProtocolError && (error.errcode===-14 || error.ret===-14)) await this.pauseSession();
+          throw new WeixinOrderedError((await this.getOrderedReceipt(threadId,sendId))!);
+        }
+      }
+      return (await this.getOrderedReceipt(threadId,sendId))!;
+    }).finally(()=>{this.mediaSendPending=false;});
+    this.sendQueue=run.catch(()=>undefined);
+    return run;
   }
 
   /** One binary message, no implicit caption sends. Reuse sendId only for the same file/conversation. */

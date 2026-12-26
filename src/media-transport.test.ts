@@ -47,6 +47,7 @@ async function fixture(args: {
   send?: (body: SendMessageReq) => Promise<any>;
   uploadUrl?: string;
   durableInbound?: WeixinDurableInbound;
+  orderedSending?: import("./ordered.js").OrderedOptions;
 }) {
   const valid = envelope(1, args.items ?? [item]);
   const p = {
@@ -65,6 +66,7 @@ async function fixture(args: {
     token: "private",
     ownerId: "peer",
     mediaEnabled: true,
+    orderedSending: args.orderedSending,
     durableInbound: args.durableInbound,
     polling: { enabled: false },
     protocolClient: p as unknown as WeixinProtocolClient,
@@ -401,4 +403,38 @@ it("GET redirect is permanently refused without following Location", async () =>
     await expect(a!.fetchData!()).rejects.toMatchObject({outcome:"permanent"});
     expect(requested).toEqual(["/redirect"]);
   } finally { await new Promise<void>(resolve=>server.close(()=>resolve())); }
+});
+
+describe("0.3 ordered posts", () => {
+  it("uses the real thread.post caption/files path and sends receipt-backed ordered children",async()=>{
+    const kinds:number[]=[];
+    const {chat,adapter}=await fixture({orderedSending:{},items:[{type:1,text_item:{text:"hi"}}],
+      fetchFn:async()=>new Response(null,{headers:{"x-encrypted-param":"fixture"}}),
+      send:async body=>{kinds.push(body.msg!.item_list![0].type!); return {message_id:String(kinds.length)};}});
+    const files=[{filename:"a.png",mimeType:"image/png",data:Buffer.from("a")},{filename:"b.pdf",mimeType:"application/pdf",data:Buffer.from("b")}];
+    try {
+      chat.onDirectMessage(async(thread)=>{await thread.post({markdown:"hello",files});});
+      await adapter.pollOnce();
+      expect(kinds).toEqual([1,2,4]);
+      const tid=await adapter.openDM("peer");
+      const receipt=await adapter.postOrdered(tid,{markdown:"test",files},{sendId:"job-1"});
+      expect(receipt.parts.map(p=>p.status)).toEqual(["accepted","accepted","accepted"]);
+      expect(await adapter.postOrdered(tid,{markdown:"test",files},{sendId:"job-1"})).toEqual(receipt);
+      await expect(adapter.postOrdered(tid,{markdown:"test",files:[...files].reverse()},{sendId:"job-1"})).rejects.toThrow("different content");
+      expect(kinds).toHaveLength(6);
+    }finally{await chat.shutdown();}
+  });
+  it("lost acknowledgement stops at the unknown part even after a replay",async()=>{
+    let sends=0;
+    const {chat,adapter}=await fixture({orderedSending:{},items:[{type:1,text_item:{text:"context"}}],
+      fetchFn:async()=>new Response(null,{headers:{"x-encrypted-param":"fixture"}}),
+      send:async()=>{if(++sends===2) throw new Error("lost ack");return {message_id:"ok"};}});
+    try {
+      await adapter.pollOnce();
+      const tid=await adapter.openDM("peer"), message={markdown:"text",files:["a","b"].map(n=>({filename:n,data:Buffer.from(n)}))};
+      for(let i=0;i<2;i++) await expect(adapter.postOrdered(tid,message,{sendId:"outbox"})).rejects.toThrow("incomplete");
+      expect((await adapter.getOrderedReceipt(tid,"outbox"))?.parts.map(p=>p.status)).toEqual(["accepted","uncertain","not-attempted"]);
+      expect(sends).toBe(2);
+    }finally{await chat.shutdown();}
+  });
 });

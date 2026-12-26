@@ -47,6 +47,7 @@ export function resolveConfig(config: WeixinAdapterConfig = {}): ResolvedWeixinA
     token,
     mediaEnabled: config.mediaEnabled === true,
     ownerId: config.ownerId,
+    orderedSending: config.orderedSending,
     trustedApiOrigins: config.trustedApiOrigins,
     durableInbound: config.durableInbound,
     onConnectionState: config.onConnectionState,
