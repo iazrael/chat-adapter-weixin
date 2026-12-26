@@ -23,9 +23,22 @@ export { WeixinLoginError } from "./login.js";
 export { WeixinMediaError } from "./media.js";
 
 export { WeixinOrderedError, splitReadableText } from "./ordered.js";
-export type { OrderedInputPart, OrderedOptions, OrderedReceipt, SendPartReceipt, SendPartStatus } from "./ordered.js";
+export type {
+  OrderedInputPart,
+  OrderedOptions,
+  OrderedReceipt,
+  SendPartReceipt,
+  SendPartStatus,
+} from "./ordered.js";
 export type { ImagePreprocessor } from "./image-preprocessor.js";
 
-export {WeixinBatchInbox} from "./batch.js";
-export type {WeixinInboundBatch} from "./batch.js";
-export type {WeixinReference} from "./references.js";
+export { WeixinBatchInbox } from "./batch.js";
+export type {
+  WeixinInboundBatch,
+  WeixinBatchOptions,
+  WeixinBatchBlobStore,
+  WeixinBatchEvent,
+  WeixinBatchPart,
+  WeixinStoredAttachment,
+} from "./batch.js";
+export type { WeixinReference } from "./references.js";

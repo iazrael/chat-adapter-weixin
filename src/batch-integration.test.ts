@@ -146,6 +146,7 @@ it("cannot send replies from a revoked/rebound inbox using the previous reply co
     ownerId: "peer",
     polling: { enabled: false },
     messageBatching: batch,
+    orderedSending: {},
     protocolClient: { getUpdates, sendMessage } as unknown as WeixinProtocolClient,
   });
   const chat = new Chat({
@@ -158,16 +159,20 @@ it("cannot send replies from a revoked/rebound inbox using the previous reply co
   try {
     const thread = a.encodeThreadId({ accountId: "bot", userId: "peer" });
     await a.pollOnce();
-    await a.postText(thread, "yes", { sendId: "1" });
+    await a.postOrdered(thread, "yes", { sendId: "1" });
+    expect((await a.getOrderedReceipt(thread, "1"))?.parts[0].status).toBe("accepted");
     expect(sendMessage).toHaveBeenCalledTimes(1);
     binding = null;
     await expect(a.postText(thread, "denied", { sendId: "2" })).rejects.toThrow();
+    await expect(a.getOrderedReceipt(thread, "1")).rejects.toThrow();
     binding = "v2";
+    await expect(a.getOrderedReceipt(thread, "1")).rejects.toThrow();
     await a.pollOnce(); // stale event from v1 must not grant reply capability to v2
     await expect(a.postText(thread, "still denied", { sendId: "3" })).rejects.toThrow();
     expect(sendMessage).toHaveBeenCalledTimes(1);
     msgId = "2";
     await a.pollOnce();
+    await expect(a.postOrdered(thread, "yes", { sendId: "1" })).rejects.toThrow();
     await a.postText(thread, "now allowed", { sendId: "4" });
     expect(sendMessage).toHaveBeenCalledTimes(2);
   } finally {

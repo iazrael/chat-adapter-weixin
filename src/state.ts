@@ -15,6 +15,10 @@ export class WeixinRuntimeState {
     private readonly bindingId = credentialId,
   ) {}
 
+  withBindingScope(scope?: string) {
+    return scope ? new WeixinRuntimeState(this.state,this.accountId,this.credentialId,JSON.stringify([this.bindingId,scope])) : this;
+  }
+
   private key(...parts: string[]): string {
     return ["weixin-v3", segment(this.accountId), ...parts.map(segment)].join(":");
   }

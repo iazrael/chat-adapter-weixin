@@ -181,3 +181,6 @@ production StateAdapter.
 - **回滚前**先停止接收新消息、交付完已封批的数据，并对账未确认发送。旧版本不能消费新 inbox，别清库。
 
 [离线可运行的 SQLite 宿主示例](examples/batched-consumer.mjs)展示公开 API、进程重开和 host receipt。示例中的内存 Chat state 仅作夹具；生产要配共享、持久、支持原子 claim/租约的 Chat SDK StateAdapter。
+
+
+`inbox.status()` 返回各状态计数；`purgeTerminal(beforeMs)` 只删除截止时间前已交付的内容和字节，保留防重放身份记录。隔离的旧绑定批次默认不清理，需管理员显式选择。待处理上限 128 条，账号数据预算 256 MiB；达到上限后反压，不删除未交付的数据。可注入 `blobStore` 在同一 SQLite 事务内持久化字节（例如宿主加密 BLOB）；不把普通外部对象存储写入伪装成事务。宿主 `receive` 如有独立绑定表，应在同一 host 事务内核对绑定版本。

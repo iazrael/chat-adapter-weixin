@@ -351,7 +351,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     const peer=this.assertThread(threadId);
     if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Invalid send ID");
     await this.assertSessionActive();
-    return this.readOrderedReceipt(this.state!,threadId,peer,sendId);
+    return this.readOrderedReceipt(this.state!.withBindingScope(await this.outboundScope(peer)),threadId,peer,sendId);
   }
 
   private async readOrderedReceipt(state:WeixinRuntimeState,threadId:string,peer:string,sendId:string):Promise<OrderedReceipt|null>{
@@ -376,7 +376,8 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     const run=this.sendQueue.then(async()=>{
       this.assertInitialized();
       await this.assertSessionActive();
-      const state=this.state!;
+      const binding=await this.outboundScope(peer);
+      const state=this.state!.withBindingScope(binding);
       const context=await this.replyContext(peer);
       if(!context) throw new ValidationError("weixin","No valid conversation context");
       const parts=await (Array.isArray(message)
@@ -396,6 +397,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
         if(prior) throw new WeixinOrderedError((await this.readOrderedReceipt(state,threadId,peer,sendId))!);
         try {
           await this.assertSessionActive();
+          if(binding && await this.outboundScope(peer)!==binding)throw new Error("Weixin binding changed");
           let item:MessageItem;
           if (p.kind==="text") item={type:MessageItemType.TEXT,text_item:{text:p.text}};
           else {
@@ -404,7 +406,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
           }
           await this.assertSessionActive();
           if(!await state.claimPart(clientId)) throw new Error("Ordered part already claimed");
-          const raw=await this.sendItems(peer,[item],context,clientId,sendId,index,p.digest);
+          const raw=await this.sendItems(peer,[item],context,clientId,sendId,index,p.digest,binding);
           await state.finishPart(clientId,"accepted",raw.message_id==null?undefined:String(raw.message_id));
         } catch(error) {
           if(error instanceof WeixinSendError && error.outcome==="rejected") await state.finishPart(clientId,"rejected");
@@ -436,6 +438,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       .then(async () => {
         this.assertInitialized();
         await this.assertSessionActive();
+        const binding=await this.outboundScope(userId);
         const ctx = await this.replyContext(userId);
         if (!ctx) throw new ValidationError("weixin", "No valid conversation context");
         const buffer =
@@ -456,7 +459,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
             .createHash("sha256")
             .update(JSON.stringify([this.config.accountId, userId, sendId, 0]))
             .digest("hex");
-        if (!(await this.state!.validateSendId(userId, sendId, digest)))
+        if (!(await this.state!.withBindingScope(binding).validateSendId(userId, sendId, digest)))
           throw new ValidationError("weixin", "Send ID reused with different content");
         const prior = await this.state!.sentStatus(clientId);
         const result = (id?: string): RawMessage<WeixinMessage> => ({
@@ -505,7 +508,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
           clientId,
           sendId,
           0,
-          digest,
+          digest,binding,
         );
         return result(raw.message_id != null ? String(raw.message_id) : undefined);
       })
@@ -533,6 +536,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     const run = this.sendQueue.then(async () => {
       this.assertInitialized();
       await this.assertSessionActive();
+      const binding=await this.outboundScope(userId);
       const contextToken = await this.replyContext(userId);
       if (!contextToken)
         throw new ValidationError(
@@ -540,7 +544,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
           "No valid conversation context; wait for an inbound message",
         );
       if (
-        !(await this.state!.validateSendId(
+        !(await this.state!.withBindingScope(binding).validateSendId(
           userId,
           sendId,
           crypto.createHash("sha256").update(text).digest("hex"),
@@ -560,7 +564,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
           contextToken,
           clientId,
           sendId,
-          i,
+          i,undefined,binding,
         );
       }
       return {
@@ -944,6 +948,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     sendId: string,
     index: number,
     contentDigest?: string,
+    binding?:string,
   ): Promise<WeixinMessage> {
     const raw: WeixinMessage = {
       from_user_id: "",
@@ -958,7 +963,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     const digest =
       contentDigest ?? crypto.createHash("sha256").update(JSON.stringify(itemList)).digest("hex");
     await this.assertSessionActive();
-    if(this.config.messageBatching && await this.replyContext(toUserId)!==contextToken)
+    if(binding && (await this.outboundScope(toUserId)!==binding || await this.replyContext(toUserId)!==contextToken))
       throw new ValidationError("weixin","Weixin reply authorization changed");
     if (!(await this.state!.claimSend(clientId, digest))) {
       const prior = await this.state!.sentStatus(clientId);
@@ -1030,6 +1035,13 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     return userId;
   }
 
+  private async outboundScope(userId:string):Promise<string|undefined>{
+    const batching=this.config.messageBatching;
+    if(!batching)return undefined;
+    const scope=await batching.authorizedScope(this.encodeThreadId({accountId:this.config.accountId,userId}));
+    if(!scope)throw new ValidationError("weixin","Weixin recipient is not authorized");
+    return scope;
+  }
   private async replyContext(userId:string):Promise<string|undefined>{
     const batching=this.config.messageBatching;
     const scope=batching?await batching.authorizedScope(this.encodeThreadId({accountId:this.config.accountId,userId})):undefined;
