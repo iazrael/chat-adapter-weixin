@@ -154,7 +154,13 @@ test("durable callback failure retries same sealed id; permanent attachment fail
     throw Error("after host commit");
   });
   f.t(2000);
-  await q.flushDue();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await q.flushDue();
+    expect(warn.mock.calls).toEqual([["Weixin batch delivery failed; retry scheduled"]]);
+  } finally {
+    warn.mockRestore();
+  }
   expect(f.receive).toHaveBeenCalledTimes(1);
   f.t(3000);
   await q.flushDue();
@@ -646,6 +652,33 @@ test("transient CDN failure retains old admission across restart, same revision 
     }),
   ).resolves.toBe("ignored");
   expect(load).toHaveBeenCalledTimes(2);
+  await q.stop();
+  f.close();
+});
+
+test("records a durable issue when no attachment or text is usable", async () => {
+  const f = fixture();
+  let q = f.make();
+  await f.connect(q);
+  await q.ingest({
+    threadId: a,
+    eventId: "failed-only",
+    text: "",
+    attachments: [{
+      type: "image",
+      fetchData: async () => { throw new WeixinMediaError("permanent", "invalid"); },
+    }],
+  });
+  await q.stop();
+  f.reopen();
+  q = f.make();
+  f.t(3000);
+  await f.connect(q);
+  await q.flushDue();
+  expect(f.delivered[0]?.events[0]).toMatchObject({
+    issue: "empty-event",
+    attachments: [{ status: "failed" }],
+  });
   await q.stop();
   f.close();
 });

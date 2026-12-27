@@ -293,7 +293,9 @@ export class WeixinBatchInbox {
     this.timer = setTimeout(
       () => {
         this.timer = undefined;
-        void this.flushDue().catch(() => {});
+        void this.flushDue().catch(() => {
+          if (!lease.signal.aborted) console.error("Weixin batch flush failed");
+        });
       },
       Math.max(minDelay, Math.min(120000, next - this.clock())),
     );
@@ -512,7 +514,9 @@ export class WeixinBatchInbox {
     } catch (e) {
       try {
         this.db.exec("ROLLBACK");
-      } catch {}
+      } catch (rollbackError) {
+        throw new AggregateError([e, rollbackError], "Weixin batch transaction and rollback failed");
+      }
       throw e;
     }
   }
@@ -707,7 +711,8 @@ export class WeixinBatchInbox {
         contents.length = 0;
         bytes = 0;
       }
-      if (!event.text.trim() && !event.attachments.length) event.issue ??= "empty-event";
+      if (!event.text.trim() && !event.attachments.some((attachment) => attachment.status === "stored"))
+        event.issue ??= "empty-event";
     }
     if ((await this.scope(threadId)) !== scope)
       throw new BindingChanged("Weixin binding changed during receive");
@@ -897,6 +902,7 @@ export class WeixinBatchInbox {
           )
           .run(this.clock(), g.id);
       } catch {
+        if (!lease.signal.aborted) console.warn("Weixin batch delivery failed; retry scheduled");
         this.db
           .prepare("UPDATE wx_batch_groups SET retry_at=? WHERE id=? AND state='sealed'")
           .run(this.clock() + 1000, g.id);

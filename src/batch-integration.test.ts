@@ -330,3 +330,61 @@ it("observes a whole already-received poll page while a slow image is being pers
     db.close();
   }
 });
+
+it("continues ordered sending after the same peer refreshes the reply context", async () => {
+  const db = new DatabaseSync(":memory:");
+  let msgId = "1";
+  const sendMessage = vi.fn(async (_request: Parameters<WeixinProtocolClient["sendMessage"]>[0]) => ({ message_id: "one" }));
+  const getUpdates = async () => ({
+    get_updates_buf: "ok",
+    msgs: [
+      {
+        message_id: msgId,
+        from_user_id: "peer",
+        to_user_id: "bot",
+        context_token: `fixture-${msgId}`,
+        message_type: 1,
+        item_list: [{ type: 1, text_item: { text: "hi" } }],
+      },
+    ],
+  });
+  const batch = new WeixinBatchInbox({
+    db,
+    accountId: "bot",
+    bindingFor: () => "v1",
+    receive: async () => {},
+  });
+  const a = new WeixinAdapter({
+    accountId: "bot",
+    token: "fixture",
+    ownerId: "peer",
+    polling: { enabled: false },
+    messageBatching: batch,
+    orderedSending: {},
+    protocolClient: { getUpdates, sendMessage } as unknown as WeixinProtocolClient,
+  });
+  const chat = new Chat({
+    adapters: { weixin: a },
+    state: createMemoryState(),
+    userName: "bot",
+    logger: "silent",
+  });
+  await chat.initialize();
+  try {
+    const thread = a.encodeThreadId({ accountId: "bot", userId: "peer" });
+    await a.pollOnce();
+    sendMessage.mockImplementationOnce(async () => {
+      msgId = "2";
+      await a.pollOnce();
+      return { message_id: "first" };
+    });
+    const receipt = await a.postOrdered(thread, [{ text: "first" }, { text: "second" }], { sendId: "plan" });
+    expect(receipt.parts.map((part) => part.status)).toEqual(["accepted", "accepted"]);
+    expect(sendMessage.mock.calls.map(([request]) => request.msg?.context_token)).toEqual(["fixture-1", "fixture-2"]);
+    await expect(a.postOrdered(thread, "invalid", {} as { sendId: string })).rejects.toThrow("invalid send ID");
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+  } finally {
+    await chat.shutdown();
+    db.close();
+  }
+});

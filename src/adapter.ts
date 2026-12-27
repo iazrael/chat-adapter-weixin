@@ -350,7 +350,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
   async getOrderedReceipt(threadId:string,sendId:string):Promise<OrderedReceipt | null> {
     this.assertInitialized();
     const peer=this.assertThread(threadId);
-    if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Invalid send ID");
+    if (typeof sendId !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Invalid send ID");
     const scope=await this.outboundScope(peer);
     await this.assertSessionActive();
     return this.readOrderedReceipt(this.state!.withBindingScope(scope),threadId,peer,sendId,scope);
@@ -372,7 +372,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
   async postOrdered(threadId:string,message:AdapterPostableMessage|readonly OrderedInputPart[],{sendId}:{sendId:string}):Promise<OrderedReceipt> {
     this.assertInitialized();
     const peer=this.assertThread(threadId);
-    if (!this.config.orderedSending || !/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Ordered sending disabled or invalid send ID");
+    if (!this.config.orderedSending || typeof sendId !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(sendId)) throw new ValidationError("weixin","Ordered sending disabled or invalid send ID");
     // Bound copied media and waiting work: at most one prepared plan per adapter.
     if (this.orderedPending>=8) throw new ValidationError("weixin","Ordered send queue is full");
     this.orderedPending++;
@@ -383,8 +383,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
       const binding=await captured;
       await this.assertBinding(peer,binding);
       const state=this.state!.withBindingScope(binding);
-      const context=await this.replyContext(peer);
-      if(!context) throw new ValidationError("weixin","No valid conversation context");
+      if (!await this.replyContext(peer)) throw new ValidationError("weixin","No valid conversation context");
       const parts=await (Array.isArray(message)
         ?freezeOrderedParts(message,this.config.orderedSending!,!!this.config.mediaEnabled,this.abortController!.signal)
         :(()=>{
@@ -409,9 +408,11 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
             const upload=await uploadBufferToWeixin({beforeNetwork:()=>this.assertBinding(peer,binding),protocol:this.protocol,fetchFn:this.fetchFn,cdnBaseUrl:this.config.cdnBaseUrl,toUserId:peer,buffer:p.bytes,mediaType:p.mediaType,signal:this.abortController!.signal});
             item=uploadedToMessageItem({uploaded:upload,kind:p.kind,fileName:p.name});
           }
-          await this.assertSessionActive();
-          if(!await state.claimPart(clientId)) throw new Error("Ordered part already claimed");
-          const raw=await this.sendItems(peer,[item],context,clientId,sendId,index,p.digest,binding);
+          const context = await this.replyContext(peer);
+          if (!context) throw new ValidationError("weixin", "No valid conversation context");
+          const raw = await this.sendItems(peer, [item], context, clientId, sendId, index, p.digest, binding, async () => {
+            if (!await state.claimPart(clientId)) throw new Error("Ordered part already claimed");
+          });
           await state.finishPart(clientId,"accepted",raw.message_id==null?undefined:String(raw.message_id));
         } catch(error) {
           if(error instanceof WeixinSendError && error.outcome==="rejected") await state.finishPart(clientId,"rejected");
@@ -975,6 +976,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     index: number,
     contentDigest?: string,
     binding?:string,
+    claimOrderedPart?: () => Promise<void>,
   ): Promise<WeixinMessage> {
     const raw: WeixinMessage = {
       from_user_id: "",
@@ -991,6 +993,7 @@ export class WeixinAdapter implements Adapter<WeixinThreadId, WeixinMessage> {
     await this.assertSessionActive();
     if(binding && (await this.outboundScope(toUserId)!==binding || await this.replyContext(toUserId)!==contextToken))
       throw new ValidationError("weixin","Weixin reply authorization changed");
+    await claimOrderedPart?.();
     if (!(await this.state!.claimSend(clientId, digest))) {
       const prior = await this.state!.sentStatus(clientId);
       if (prior && prior.digest !== digest)

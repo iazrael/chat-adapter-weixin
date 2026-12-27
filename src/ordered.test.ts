@@ -16,6 +16,7 @@ describe("ordered plan limits and identity",()=>{
     const file={filename:"a",mimeType:"application/pdf",data:Buffer.from("sample")};
     const plan=await freezeOrderedParts([{text:"first"},{file},{text:"second"}],{},true);
     expect(plan.map(x=>x.kind)).toEqual(["text","file","text"]);
+    expect(() => freezeOrderedParts([{text:"first"},{text:"\n"},{text:"second"}],{},true)).toThrow("blank");
     const changed=await freezeOrderedParts([{file:{...file,mimeType:"application/zip"}}],{},true);
     expect(changed[0].digest).not.toBe(plan[1].digest);
     await expect(freezeOrderedParts([{text:"a"},{file}],{},false)).rejects.toThrow("disabled");

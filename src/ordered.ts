@@ -113,7 +113,10 @@ async function compile(parts:readonly (TextPart|{file:FileUpload|Attachment})[],
 }
 export function freezeOrderedParts(parts:readonly OrderedInputPart[],options:OrderedOptions,enabled:boolean,signal?:AbortSignal){
   return compile(parts.map(p=>{
-    if(typeof p.text==="string"&&p.file===undefined)return {text:p.text};
+    if (typeof p.text === "string" && p.file === undefined) {
+      if (!p.text.trim()) throw new Error("Ordered text part must not be blank");
+      return { text: p.text };
+    }
     if(p.file&&p.text===undefined)return {file:p.file};
     throw new Error("Invalid ordered part");
   }),options,enabled,signal);
